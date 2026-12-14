@@ -23,9 +23,17 @@ const ENGINES = [
   'keil-devices.mjs',
   'keil-symbols.mjs',
   'keil-completion.mjs',
+  // FIM 协议协商（端点/请求体/解析）。漏了它，打包版 server.mjs 会在 import
+  // 时抛 ERR_MODULE_NOT_FOUND——上一个成员 keil-flash.mjs 正是这样炸的。
+  'keil-fim.mjs',
+  'keil-chat-history.mjs',
+  'keil-settings-store.mjs',
+  'keil-agent.mjs',
+  'keil-completion-context.mjs',
   'keil-skills.mjs',
   'keil-skill-inject.mjs',
   'keil-flash.mjs',
+  'keil-universal-flasher.mjs',
   'keil-tokens.mjs',
   'keil-skill-install.mjs',
   'keil-project.mjs',
@@ -34,7 +42,7 @@ const ENGINES = [
 await rm(stage, { recursive: true, force: true })
 await mkdir(stage, { recursive: true })
 
-for (const entry of ['electron-main.mjs', 'server.mjs', 'public', 'skills', 'prompts.json']) {
+for (const entry of ['electron-main.mjs', 'external-url.mjs', 'server.mjs', 'public', 'skills', 'prompts.json']) {
   await cp(join(appDir, entry), join(stage, entry), { recursive: true })
 }
 for (const name of ENGINES) {

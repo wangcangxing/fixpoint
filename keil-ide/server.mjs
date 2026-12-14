@@ -16,6 +16,7 @@
  * no Proteus, no multi-project workspace.
  */
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, copyFile, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -38,6 +39,7 @@ import {
   readDeviceHeader,
 } from '../keil-devices.mjs'
 import { DEFAULT_STOPS, CompletionLruCache, decideMultiline, postprocessCompletion, truncateByTokens } from '../keil-completion.mjs'
+import { completionPlans, isRetryableStatus, parseCompletionPayload, requestBodyForPlan } from '../keil-fim.mjs'
 import {
   findProjectRoot,
   isModelInvocable,
@@ -49,8 +51,18 @@ import {
 import { DEFAULT_PRICING, TokenMeter } from '../keil-tokens.mjs'
 import { composeUserContent, pickAutoSkill } from '../keil-skill-inject.mjs'
 import { STCGAL_BAUDS, STCGAL_PROTOCOLS, discoverStcgal, listSerialPorts, startStcgalFlash } from '../keil-flash.mjs'
+import {
+  discoverUniversalFlasher,
+  launchUniversalFlasherGui,
+  listUniversalProbes,
+  startUniversalFlash,
+} from '../keil-universal-flasher.mjs'
 import { installSkill, uninstallSkill } from '../keil-skill-install.mjs'
 import { DEFAULT_DEVICE, c51ProjectXml, parseWorkspace, starterSource, workspaceXml } from '../keil-project.mjs'
+import { createChatHistoryStore } from '../keil-chat-history.mjs'
+import { createSettingsStore } from '../keil-settings-store.mjs'
+import { runAgent } from '../keil-agent.mjs'
+import { buildCompletionContext } from '../keil-completion-context.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const PUBLIC_DIR = join(here, 'public')
@@ -66,6 +78,19 @@ const CHAT_TIMEOUT_MS = Number(process.env.KEIL_IDE_CHAT_TIMEOUT ?? 300000)
 const COMPLETE_TIMEOUT_MS = Number(process.env.KEIL_IDE_INLINE_TIMEOUT ?? 8000)
 const COMPLETE_CACHE_TTL_MS = 60_000
 const COMPLETE_CACHE_MAX = 200
+const COMPLETE_CONTEXT_CHARS = 1200
+
+/** Chat history lives beside settings, never inside the user's Keil project. */
+const historyStores = new Map()
+function historyStoreFor(project) {
+  const key = project ? resolve(project) : '__default__'
+  if (!historyStores.has(key)) {
+    const id = createHash('sha256').update(key).digest('hex').slice(0, 24)
+    const file = join(dirname(SETTINGS_PATH), 'chat-history', `${id}.json`)
+    historyStores.set(key, createChatHistoryStore({ file, maxMessages: 100, maxChars: 200000 }))
+  }
+  return historyStores.get(key)
+}
 
 /**
  * Files the user explicitly opened through the dialog. They may be read AND written
@@ -175,6 +200,59 @@ const completeMeter = new TokenMeter()
 // /api/flash/cancel; `done` always clears this handle, including on error.
 let activeFlash = null
 
+// At most one build at a time. Two UV4.exe runs pointed at the same Objects/
+// directory race each other and can emit an unpredictable hex (a double-tap of
+// F7 used to do exactly that). Unlike flashing, a second build must not be
+// rejected — the user expects two quick presses to queue up and both finish —
+// so every build (single and each member of a batch) waits its turn on this
+// promise chain. `buildWaiters` counts requests currently queued or running so a
+// caller can tell the UI it had to wait (`queued: true`).
+let buildGate = Promise.resolve()
+let buildWaiters = 0
+const buildProgress = { current: null, last: null }
+
+/**
+ * Serialise a build behind every build already queued or running. Resolves with
+ * `{ result, queued }`: `result` is the promise of `fn()` (rejections pass
+ * through untouched), `queued` is true when another build held the gate when we
+ * arrived. The chain is advanced by a settle-only handler, so a failed build can
+ * never wedge the queue — the next one still runs.
+ */
+function withBuildGate(fn, meta = {}) {
+  const queued = buildWaiters > 0
+  buildWaiters += 1
+  const tracked = async () => {
+    const current = {
+      kind: meta.kind === 'workspace' ? 'workspace' : 'project',
+      project: String(meta.project ?? ''),
+      rebuild: meta.rebuild === true,
+      startedAt: new Date().toISOString(),
+    }
+    buildProgress.current = current
+    let ok = false
+    try {
+      const value = await fn()
+      ok = true
+      return value
+    } finally {
+      buildProgress.last = {
+        kind: current.kind,
+        project: current.project,
+        ok,
+        finishedAt: new Date().toISOString(),
+      }
+      // Finish accounting in the same synchronous block as the status update.
+      // Otherwise a queued build can briefly see `active=false, queued=1`, and a
+      // newly arriving build can be misclassified as not queued.
+      buildWaiters = Math.max(0, buildWaiters - 1)
+      buildProgress.current = null
+    }
+  }
+  const result = buildGate.then(tracked, tracked)
+  buildGate = result.then(() => undefined, () => undefined)
+  return { result, queued }
+}
+
 /**
  * First-run seed. Deliberately machine-independent: an earlier version seeded the
  * author's own `E:\单片机\作业2\C program.uvproj`, so EVERY other install opened a
@@ -183,6 +261,9 @@ let activeFlash = null
 const DEFAULT_SETTINGS = {
   project: '',
   recent: [],
+  // Interface language. Kept separate from AI/model settings so switching it does
+  // not rewrite provider configuration or conversation content.
+  ui: { language: 'zh' },
   // Multi-project workspace (`.uvmpw`); empty = single-project mode.
   workspace: '',
   recentWorkspaces: [],
@@ -221,6 +302,13 @@ const DEFAULT_SETTINGS = {
       debounceMs: 300,
       minPrefixChars: 3,
       url: '',
+      // Which wire protocol to use. `auto` = try the FIM /completions endpoint
+      // first (DeepSeek needs its /beta path), then fall back to /chat/completions
+      // for backends that have no FIM endpoint. See ../keil-fim.mjs.
+      apiStyle: 'auto',
+      // Chat fallback must suppress thinking models, otherwise `content` is empty
+      // and the whole answer hides in `reasoning_content`.
+      disableThinking: true,
       stop: ['\n\n', '```'],
     },
   },
@@ -268,9 +356,15 @@ const DEFAULT_SETTINGS = {
   },
 }
 
+const settingsStore = createSettingsStore({ file: SETTINGS_PATH, defaults: DEFAULT_SETTINGS })
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  // `.mjs` is loaded by the page as `<script type="module">`, and module scripts
+  // force a MIME check — `application/octet-stream` makes the browser refuse to
+  // run them. Keep the same type as `.js`.
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
@@ -288,13 +382,7 @@ const MIME = {
  * erase the user's history on a read. The next real save persists the cleaned list.
  */
 async function loadSettings() {
-  let settings
-  try {
-    settings = { ...DEFAULT_SETTINGS, ...JSON.parse(await readFile(SETTINGS_PATH, 'utf8')) }
-  } catch {
-    settings = { ...DEFAULT_SETTINGS }
-    await writeFile(SETTINGS_PATH, `${JSON.stringify(DEFAULT_SETTINGS, null, 2)}\n`, 'utf8')
-  }
+  const { settings } = await settingsStore.load()
   const exists = async (value) => Boolean(value) && Boolean(await statOrNull(String(value)))
   if (settings.project && !(await exists(settings.project))) {
     settings = { ...settings, project: '' }
@@ -306,21 +394,16 @@ async function loadSettings() {
     }
     if (kept.length !== settings.recent.length) settings = { ...settings, recent: kept }
   }
+  if (settings.ui?.language !== 'en' && settings.ui?.language !== 'zh') {
+    settings = { ...settings, ui: { ...(settings.ui ?? {}), language: 'zh' } }
+  }
   return settings
 }
 
-/** Persist settings; the `ai`, `editor` and `skills` groups merge one level deep
- *  so a patch that omits the API key does not silently erase the stored one. */
+/** Persist settings inside one queued read/merge/atomic-rename operation.
+ * Nested groups (notably ai.inline) are merged without discarding omitted keys. */
 async function saveSettings(patch) {
-  const current = await loadSettings()
-  const next = { ...current, ...patch }
-  for (const group of ['ai', 'editor', 'skills', 'backup', 'sync', 'prompts', 'flash']) {
-    if (patch[group] && typeof patch[group] === 'object') {
-      next[group] = { ...(current[group] ?? {}), ...patch[group] }
-    }
-  }
-  await writeFile(SETTINGS_PATH, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
-  return next
+  return settingsStore.update(patch)
 }
 
 /** Resolve a path and refuse anything outside the project directory. */
@@ -381,49 +464,6 @@ function agentPrompt({ prompt, project, toolchain }) {
   ]
     .filter(Boolean)
     .join('\n')
-}
-
-/** Run the one-shot DSH agent; returns its stdout text. */
-function runAgent(fullPrompt, cwd, signal) {
-  const script =
-    process.env.KEIL_IDE_DSH ??
-    join(process.env.LOCALAPPDATA ?? 'C:\\Windows', 'deepseek-harness', 'bin', 'dsh.ps1')
-  const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '--profile', 'headless', fullPrompt]
-  return new Promise((resolve) => {
-    const child = spawn('powershell.exe', args, {
-      cwd,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    let stdout = ''
-    let stderr = ''
-    let timedOut = false
-    const timer = setTimeout(() => {
-      timedOut = true
-      child.kill()
-    }, CHAT_TIMEOUT_MS)
-    child.stdout.on('data', (chunk) => {
-      stdout += chunk.toString('utf8')
-    })
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString('utf8')
-    })
-    child.on('error', (error) => {
-      clearTimeout(timer)
-      resolve({ ok: false, text: `无法启动 agent: ${error.message}` })
-    })
-    child.on('close', (exitCode) => {
-      clearTimeout(timer)
-      resolve({
-        ok: exitCode === 0 && !timedOut,
-        text: stdout.trim() || (timedOut ? '（agent 超时被终止）' : ''),
-        stderr: stderr.trim(),
-        exitCode,
-        timedOut,
-        command: `powershell -File ${script} --profile headless <prompt>`,
-      })
-    })
-  })
 }
 
 /* ---------- AI backends: OpenAI-compatible (default) and DSH headless ---------- */
@@ -742,6 +782,8 @@ function effectiveAi(settings, aiPatch = {}) {
       debounceMs: Number(inline.debounceMs ?? 300),
       minPrefixChars: Number(inline.minPrefixChars ?? 3),
       url: String(process.env.KEIL_IDE_INLINE_URL ?? inline.url ?? ''),
+      apiStyle: process.env.KEIL_IDE_INLINE_STYLE ?? (['auto', 'fim', 'chat'].includes(inline.apiStyle) ? inline.apiStyle : 'auto'),
+      disableThinking: inline.disableThinking !== false,
       stop: Array.isArray(inline.stop) ? inline.stop : DEFAULT_STOPS,
     },
   }
@@ -849,32 +891,56 @@ async function deviceLibraryContext(project, prompt) {
  * linker map change (so completion does not re-parse on every keystroke).
  */
 const symbolCache = new Map()
-async function symbolsFor(project) {
-  const info = await readProjectInfo(project).catch(() => undefined)
-  if (!info) return { error: `无法读取工程: ${project}` }
-  const stampFiles = [
+const symbolInflight = new Map()
+async function symbolStamp(files) {
+  const parts = []
+  for (const file of [...new Set(files)]) {
+    const fileStat = await statOrNull(file)
+    parts.push(`${file}:${fileStat ? fileStat.mtimeMs : 0}:${fileStat ? fileStat.size : 0}`)
+  }
+  return parts.join('|')
+}
+function symbolBaseFiles(info) {
+  return [
     info.project,
     ...info.declaredSources.map((source) =>
       source.path ? resolve(info.projectDir, source.path) : join(info.projectDir, source.name),
     ),
     join(info.projectDir, 'Listings', `${info.outputName}.m51`),
   ]
-  const parts = []
-  for (const file of stampFiles) {
-    const fileStat = await statOrNull(file)
-    parts.push(`${fileStat ? fileStat.mtimeMs : 0}:${fileStat ? fileStat.size : 0}`)
-  }
-  const key = parts.join('|')
+}
+async function symbolsFor(project) {
+  const info = await readProjectInfo(project).catch(() => undefined)
+  if (!info) return { error: `无法读取工程: ${project}` }
+  const baseFiles = symbolBaseFiles(info)
+  const baseKey = await symbolStamp(baseFiles)
   const cached = symbolCache.get(project)
-  if (cached && cached.key === key) return { ...cached.index, cached: true }
-  const include = await resolveC51IncludeDir(run)
-  const index = await buildSymbolIndex(project, { c51IncludeDir: include.dir })
-  symbolCache.set(project, { key, index })
-  return { ...index, cached: false }
+  if (cached) {
+    const key = await symbolStamp([...baseFiles, ...cached.dependencies])
+    if (cached.key === key) return { ...cached.index, cached: true }
+  }
+  const running = symbolInflight.get(project)
+  if (running?.baseKey === baseKey) {
+    const index = await running.promise
+    return { ...index, cached: true, deduped: true }
+  }
+  const pending = (async () => {
+    const include = await resolveC51IncludeDir(run)
+    const { dependencyFiles, ...index } = await buildSymbolIndex(project, { c51IncludeDir: include.dir })
+    const key = await symbolStamp([...baseFiles, ...dependencyFiles])
+    symbolCache.set(project, { key, index, dependencies: dependencyFiles })
+    return index
+  })()
+  symbolInflight.set(project, { baseKey, promise: pending })
+  try {
+    return { ...(await pending), cached: false }
+  } finally {
+    if (symbolInflight.get(project)?.promise === pending) symbolInflight.delete(project)
+  }
 }
 
 /** One non-streaming OpenAI-compatible completion. */
-async function chatOnce(ai, messages) {
+async function chatOnce(ai, messages, signal) {
   const url = `${ai.baseURL}/chat/completions`
   try {
     const response = await fetch(url, {
@@ -891,6 +957,7 @@ async function chatOnce(ai, messages) {
         ...reasoningEffortField(ai.reasoningEffort),
         stream: false,
       }),
+      signal,
     })
     const raw = await response.text()
     if (!response.ok) {
@@ -932,7 +999,24 @@ async function streamChat(res, ai, messages) {
     'cache-control': 'no-cache',
     connection: 'keep-alive',
   })
-  const send = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`)
+  // `res` emits 'close' BOTH when the response ends normally and when the
+  // client drops the connection, so we cannot abort on every close — that would
+  // cut the stream right before it finishes. Track the two states instead: a
+  // real disconnect (panel closed, tab navigated) must abort the upstream fetch
+  // too, otherwise we keep paying the provider for a whole reply that goes into
+  // a dead socket.
+  let finished = false
+  let clientGone = false
+  const send = (payload) => {
+    // Never write once the socket is gone or the response has ended.
+    if (clientGone || res.writableEnded) return
+    res.write(`data: ${JSON.stringify(payload)}\n\n`)
+  }
+  res.on('close', () => {
+    if (finished || res.writableEnded) return
+    clientGone = true
+    controller.abort()
+  })
   try {
     const upstream = await fetch(url, {
       method: 'POST',
@@ -953,7 +1037,8 @@ async function streamChat(res, ai, messages) {
     if (!upstream.ok || !upstream.body) {
       const raw = await upstream.text().catch(() => '')
       send({ error: `上游 ${upstream.status}: ${raw.slice(0, 600) || '(空响应)'}`, url })
-      return res.end()
+      res.end()
+      return { usage: null, text: '' }
     }
     const reader = upstream.body.getReader()
     const decoder = new TextDecoder()
@@ -1033,7 +1118,7 @@ async function streamChat(res, ai, messages) {
         contentChars: text.length,
         reasoningChars: reasoning.length,
       })
-      return usage
+      return { usage, text }
     }
     // Flush the tail: a final `data:` line often arrives WITHOUT a trailing newline,
     // and a multi-byte character can still sit inside the decoder. Dropping that tail
@@ -1054,77 +1139,99 @@ async function streamChat(res, ai, messages) {
       maxTokens: outputCap(ai),
       maxOutputChars: sizeOrZero(ai.maxOutputChars),
     })
-    return usage
+    return { usage, text: full }
   } catch (error) {
-    send({ error: `调用失败: ${error.message}`, url })
+    // A client disconnect (or the timeout) aborts the fetch, which lands here as
+    // an AbortError. When the client is gone `send` is a no-op and we stay
+    // quiet, so an aborted stream neither writes to a dead socket nor prints a
+    // stack. A timeout with a live client still reports the failure as before.
+    if (!clientGone) send({ error: `调用失败: ${error.message}`, url })
+    return { usage: null, text: '' }
   } finally {
+    finished = true
     clearTimeout(timer)
     res.end()
   }
 }
 
-/** One fill-in-the-middle completion.
+/**
+ * Remember which wire protocol actually worked for a baseURL+model.
  *
- *  Streams when `partialMs > 0`, and returns whatever the model has produced once
- *  that deadline passes — the trick Continue uses in `showWhateverWeHaveAtXMs`
- *  (`autocomplete/filtering/streamTransforms/lineStream.ts`). A slow cloud
- *  endpoint then still shows *something* in the few hundred milliseconds a
- *  developer is willing to wait, instead of nothing for 1-3 seconds.
- *
- *  An empty stream at the deadline keeps waiting (an empty ghost text is useless),
- *  and a partial answer is never cached by the caller.
+ * Without this, a chat-only backend would pay one failing `/completions` probe
+ * on EVERY keystroke before falling back. The key includes the user's style/url
+ * overrides so changing them in Settings invalidates the memory immediately.
  */
-async function completeOnce(ai, prefix, suffix, options = {}) {
-  const multiline = options.multiline !== false
-  const partialMs = Math.max(0, Number(options.partialMs ?? ai.inline.partialMs ?? 0))
-  const baseURL = ai.inline.baseURL || ai.baseURL
-  const model = ai.inline.model || ai.model
-  const apiKey = ai.inline.apiKey || ai.apiKey
-  const url = ai.inline.url || `${baseURL}/completions`
-  // A single-line request stops the model at the line break instead of hoping.
-  const stop = multiline ? ai.inline.stop : [...new Set([...ai.inline.stop, '\n'])]
+const resolvedCompletionPlans = new Map()
+function completionPlanKey(ai) {
+  const inline = ai.inline ?? {}
+  return [inline.baseURL || ai.baseURL, inline.model || ai.model, inline.apiStyle || 'auto', inline.url || ''].join('|')
+}
+function rememberCompletionPlan(ai, plan) {
+  resolvedCompletionPlans.set(completionPlanKey(ai), plan)
+}
+function preferredCompletionPlans(ai) {
+  const all = completionPlans(ai)
+  const resolved = resolvedCompletionPlans.get(completionPlanKey(ai))
+  if (!resolved) return all
+  // Keep the other protocol as a fallback: a remembered FIM endpoint can still
+  // go down, and a transient 500 should not disable completion for the session.
+  return [resolved, ...all.filter((plan) => plan.kind !== resolved.kind)]
+}
+
+/**
+ * One attempt against ONE endpoint. Split out of `completeOnce` so protocol
+ * fallback can try the next candidate without duplicating the stream reader.
+ */
+async function attemptCompletion(plan, context) {
+  const { prefix, suffix, stop, partialMs, multiline, maxTokens, disconnectSignal, started, contextText } = context
+  const wirePrefix = contextText ? `${contextText}\n${prefix}` : prefix
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), COMPLETE_TIMEOUT_MS)
-  const started = Date.now()
+  // Node 22: AbortSignal.any lets the 8s timeout AND the browser's cancel share
+  // one fetch. Cancelling the editor request used to leave the upstream running
+  // (and billing) until its own timeout — on fast typing that is many dead calls.
+  const signal = disconnectSignal ? AbortSignal.any([controller.signal, disconnectSignal]) : controller.signal
   let firstChunkMs = 0
   let earlyStop = ''
   try {
-    const response = await fetch(url, {
+    const response = await fetch(plan.url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+        ...(plan.apiKey ? { authorization: `Bearer ${plan.apiKey}` } : {}),
       },
-      body: JSON.stringify({
-        model,
-        prompt: prefix,
-        suffix,
-        max_tokens: ai.inline.maxTokens,
-        temperature: 0,
-        stream: partialMs > 0,
-        stop,
-      }),
-      signal: controller.signal,
+      body: JSON.stringify(
+        requestBodyForPlan(plan, wirePrefix, suffix, { maxTokens, stop, stream: partialMs > 0 }),
+      ),
+      signal,
     })
     if (!response.ok) {
       const detail = await response.text().catch(() => '')
-      return { ok: false, error: `上游 ${response.status}: ${detail.slice(0, 300) || '(空响应)'}`, url, model }
+      return {
+        ok: false,
+        retryable: isRetryableStatus(response.status),
+        status: response.status,
+        error: `${plan.kind} ${response.status}: ${detail.slice(0, 220) || '(空响应)'}`,
+        url: plan.url,
+        model: plan.model,
+      }
     }
 
     const contentType = response.headers.get('content-type') ?? ''
     const isStream = contentType.includes('event-stream')
     let rawText = ''
+    let reasoning = ''
     let usage = null
 
-    /** Parse one SSE data-frame payload; both completion shapes are accepted. */
+    /** Both wire shapes go through the same parser (see ../keil-fim.mjs). */
     const takeFrame = (payload) => {
       const trimmed = payload.trim()
       if (!trimmed || trimmed === '[DONE]') return
       try {
-        const json = JSON.parse(trimmed)
-        if (json.usage) usage = json.usage
-        const choice = json.choices?.[0]
-        rawText += choice?.text ?? choice?.delta?.content ?? ''
+        const parsed = parseCompletionPayload(JSON.parse(trimmed))
+        rawText += parsed.text ?? ''
+        reasoning += parsed.reasoning ?? ''
+        if (parsed.usage) usage = parsed.usage
       } catch {
         // A malformed frame must not kill the completion.
       }
@@ -1172,10 +1279,34 @@ async function completeOnce(ai, prefix, suffix, options = {}) {
       }
     } else {
       const text = await response.text()
-      const json = JSON.parse(text)
-      const choice = json.choices?.[0]
-      rawText = choice?.text ?? choice?.message?.content ?? ''
-      usage = json.usage ?? null
+      let json
+      try {
+        json = JSON.parse(text)
+      } catch {
+        return {
+          ok: false,
+          retryable: true,
+          status: 200,
+          error: `${plan.kind} 返回的不是 JSON（前 120 字）：${text.slice(0, 120)}`,
+          url: plan.url,
+        }
+      }
+      const parsed = parseCompletionPayload(json)
+      rawText = parsed.text
+      reasoning = parsed.reasoning
+      usage = parsed.usage
+    }
+
+    // A thinking model answers with reasoning_content and an empty content. That
+    // is NOT an empty completion: say so, and let the caller try the other plan.
+    if (!rawText.trim() && reasoning.trim()) {
+      return {
+        ok: false,
+        retryable: true,
+        status: 200,
+        error: '模型只输出了思考过程（content 为空）：请在设置里换非思考模型，或保持「关闭思考」开启',
+        url: plan.url,
+      }
     }
 
     const { text, notes } = postprocessCompletion(rawText, { prefix, suffix, multiline })
@@ -1185,8 +1316,8 @@ async function completeOnce(ai, prefix, suffix, options = {}) {
       ok: true,
       text,
       notes,
-      url,
-      model,
+      url: plan.url,
+      model: plan.model,
       rawLength: rawText.length,
       usage,
       partial,
@@ -1195,9 +1326,67 @@ async function completeOnce(ai, prefix, suffix, options = {}) {
       ms: Date.now() - started,
     }
   } catch (error) {
-    return { ok: false, error: error.name === 'AbortError' ? `超时（>${COMPLETE_TIMEOUT_MS} ms）` : error.message, url, model }
+    return {
+      ok: false,
+      clientGone: Boolean(disconnectSignal?.aborted),
+      retryable: false,
+      error: disconnectSignal?.aborted
+        ? '客户端已取消'
+        : error.name === 'AbortError'
+          ? `超时（>${COMPLETE_TIMEOUT_MS} ms）`
+          : error.message,
+      url: plan.url,
+      model: plan.model,
+    }
   } finally {
     clearTimeout(timer)
+  }
+}
+
+/**
+ * One fill-in-the-middle completion, with protocol negotiation.
+ *
+ * Streams when `partialMs > 0` and returns whatever the model has produced once
+ * that deadline passes (Continue's "show whatever we have at X ms"). Tries the
+ * FIM endpoint first, then chat, because DeepSeek's FIM is Beta-only and most
+ * other OpenAI-compatible servers only implement /chat/completions.
+ *
+ * A partial answer is never cached by the caller.
+ */
+async function completeOnce(ai, prefix, suffix, options = {}) {
+  const multiline = options.multiline !== false
+  const partialMs = Math.max(0, Number(options.partialMs ?? ai.inline.partialMs ?? 0))
+  const stop = multiline ? ai.inline.stop : [...new Set([...ai.inline.stop, '\n'])]
+  const plans = options.plans?.length ? options.plans : preferredCompletionPlans(ai)
+  const started = Date.now()
+  const attempts = []
+
+  for (const plan of plans) {
+    if (options.disconnectSignal?.aborted) break
+    const result = await attemptCompletion(plan, {
+      prefix,
+      suffix,
+      stop,
+      partialMs,
+      multiline,
+      maxTokens: ai.inline.maxTokens,
+      disconnectSignal: options.disconnectSignal,
+      contextText: options.contextText ?? '',
+      started,
+    })
+    attempts.push({ kind: plan.kind, url: plan.url, ok: result.ok, error: result.ok ? '' : result.error })
+    if (result.ok) {
+      rememberCompletionPlan(ai, plan)
+      return { ...result, plan: { kind: plan.kind, url: plan.url }, attempts }
+    }
+    if (result.clientGone || !result.retryable) break
+  }
+  return {
+    ok: false,
+    error: attempts.map((entry) => entry.error).filter(Boolean).join(' → ') || '补全端点不可用',
+    model: plans[0]?.model ?? '',
+    url: plans.at(-1)?.url ?? '',
+    attempts,
   }
 }
 
@@ -1215,7 +1404,22 @@ function cacheFor(namespace) {
   }
   return cache
 }
-const completeStats = { requests: 0, hits: 0, errors: 0, lastMs: 0 }
+const completeStats = { requests: 0, hits: 0, errors: 0, lastMs: 0, deduped: 0 }
+
+/**
+ * In-flight single-flight: Monaco can fire several providers before the first
+ * answer lands (debounce is 300ms, a cloud completion can take seconds). Two
+ * identical requests used to be two bills. Waiters share ONE upstream promise.
+ */
+const inflightCompletions = new Map()
+function stableHash(text) {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(36)
+}
 
 /** Model lists are cached per endpoint+key: the picker asks often, providers dislike it. */
 const modelCache = new Map()
@@ -1461,6 +1665,22 @@ function sendFile(res, path) {
 }
 
 /**
+ * DNS-rebinding guard. Binding to 127.0.0.1 stops a remote machine from
+ * connecting directly, but not a page on `evil.example.com` whose owner points
+ * the name at 127.0.0.1 — the browser then treats our API as same-origin and can
+ * call /api/file to read or overwrite the user's project sources. Requiring the
+ * Host header to name loopback (with the real port) rejects those requests: a
+ * rebound one carries `Host: evil.example.com`. Electron loads the page from
+ * 127.0.0.1 and a dev browser uses localhost, so both must stay allowed. A
+ * missing Host header is never legitimate here and is refused.
+ */
+function isAllowedHost(hostHeader) {
+  if (!hostHeader) return false
+  const host = String(hostHeader).toLowerCase()
+  return host === `127.0.0.1:${PORT}` || host === `localhost:${PORT}` || host === `[::1]:${PORT}`
+}
+
+/**
  * Validate dialog filters coming from the page.
  *
  * Electron refuses an entry with an empty `extensions` list, and `'*'` is the
@@ -1483,9 +1703,39 @@ function pickerFilters(value) {
   return list.length ? list : undefined
 }
 
+/** State-changing routes must not be triggerable by a link, prefetch or crawler. */
+const POST_ROUTES = new Set([
+  '/api/build',
+  '/api/file/new',
+  '/api/project/add-file',
+  '/api/project/new',
+  '/api/prompts/ensure',
+  '/api/prompts/save',
+  '/api/workspace/new',
+  '/api/workspace/add',
+  '/api/workspace/remove',
+  '/api/workspace/allow-batch',
+  '/api/workspace/build',
+  '/api/reveal',
+  '/api/complete',
+  '/api/ai/test',
+  '/api/skills/install',
+  '/api/skills/uninstall',
+  '/api/chat/history/clear',
+  '/api/chat',
+  '/api/flash/cancel',
+  '/api/flash/start',
+  '/api/universal-flash/start',
+  '/api/universal-flash/cancel',
+  '/api/universal-flash/open-gui',
+])
+
 /** API routing. */
 async function handleApi(req, res, url) {
   const settings = await loadSettings()
+  if (POST_ROUTES.has(url.pathname) && req.method !== 'POST') {
+    return sendJson(res, 405, { error: 'method not allowed' })
+  }
 
   if (url.pathname === '/api/health') {
     // Redacted: this endpoint is reachable by any local page, and the model list
@@ -1497,6 +1747,9 @@ async function handleApi(req, res, url) {
     if (req.method === 'POST') {
       const patch = await readBody(req)
       let clearKeys = false
+      if (patch.ui && typeof patch.ui === 'object') {
+        patch.ui = { ...patch.ui, language: patch.ui.language === 'en' ? 'en' : 'zh' }
+      }
       if (patch.ai && typeof patch.ai === 'object') {
         const aiPatch = { ...patch.ai }
         if (aiPatch.clearApiKey) {
@@ -1559,15 +1812,34 @@ async function handleApi(req, res, url) {
     }
   }
 
+  if (url.pathname === '/api/build/status') {
+    if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' })
+    return sendJson(res, 200, {
+      active: Boolean(buildProgress.current),
+      queued: Math.max(0, buildWaiters - (buildProgress.current ? 1 : 0)),
+      current: buildProgress.current,
+      last: buildProgress.last,
+    })
+  }
+
   if (url.pathname === '/api/build') {
     const body = await readBody(req)
     const project = body.project || settings.project
     if (!project) return sendJson(res, 400, { error: '还没有打开工程：先点「新建工程…」或「打开工程…」' })
     const mode = body.mode === 'rebuild' ? 'rebuild' : body.mode === 'clean' ? 'clean' : 'build'
     try {
-      const value = await buildProject(run, { project, mode })
+      // Queued, not rejected: a second F7 waits for the first UV4 run to finish
+      // instead of racing it over the same Objects/ directory.
+      const { result, queued } = withBuildGate(() => buildProject(run, { project, mode }), {
+        kind: 'project', project, rebuild: mode === 'rebuild',
+      })
+      const value = await result
       const info = await readProjectInfo(project).catch(() => undefined)
-      return sendJson(res, 200, { value, hex: info ? await hexInfo(info) : undefined })
+      return sendJson(res, 200, {
+        value,
+        hex: info ? await hexInfo(info) : undefined,
+        ...(queued ? { queued: true } : {}),
+      })
     } catch (error) {
       return sendJson(res, 200, { error: error.message, project, mode })
     }
@@ -2100,32 +2372,38 @@ async function handleApi(req, res, url) {
     const parsed = parseWorkspace(text)
     const workspaceDir = dirname(file)
     const results = []
-    for (const member of parsed.projects) {
-      const project = isAbsolute(member.pathAndName) ? member.pathAndName : resolve(workspaceDir, member.pathAndName)
-      if (!member.batchBuild) {
-        results.push({ project, name: basename(project), skipped: true, reason: '未勾选"参与批量编译"' })
-        continue
+    // The loop already awaits one member at a time; wrapping the whole batch in
+    // the same gate keeps it from interleaving with a manual /api/build on a
+    // member (they can share header/output dirs, so the same Objects/ race
+    // applies). Still sequential — never parallel.
+    await withBuildGate(async () => {
+      for (const member of parsed.projects) {
+        const project = isAbsolute(member.pathAndName) ? member.pathAndName : resolve(workspaceDir, member.pathAndName)
+        if (!member.batchBuild) {
+          results.push({ project, name: basename(project), skipped: true, reason: '未勾选"参与批量编译"' })
+          continue
+        }
+        if (!(await statOrNull(project))) {
+          results.push({ project, name: basename(project), skipped: true, reason: '文件不存在' })
+          continue
+        }
+        try {
+          const value = await buildProject(run, { project, mode: body.mode === 'rebuild' ? 'rebuild' : 'build' })
+          const info = await readProjectInfo(project).catch(() => undefined)
+          results.push({
+            project,
+            name: info?.outputName || basename(project),
+            status: value.status,
+            exitCode: value.exitCode,
+            errors: value.errorCount ?? 0,
+            warnings: value.warningCount ?? 0,
+            hex: info ? await hexInfo(info) : undefined,
+          })
+        } catch (error) {
+          results.push({ project, name: basename(project), status: 'error', error: error.message })
+        }
       }
-      if (!(await statOrNull(project))) {
-        results.push({ project, name: basename(project), skipped: true, reason: '文件不存在' })
-        continue
-      }
-      try {
-        const value = await buildProject(run, { project, mode: body.mode === 'rebuild' ? 'rebuild' : 'build' })
-        const info = await readProjectInfo(project).catch(() => undefined)
-        results.push({
-          project,
-          name: info?.outputName || basename(project),
-          status: value.status,
-          exitCode: value.exitCode,
-          errors: value.errorCount ?? 0,
-          warnings: value.warningCount ?? 0,
-          hex: info ? await hexInfo(info) : undefined,
-        })
-      } catch (error) {
-        results.push({ project, name: basename(project), status: 'error', error: error.message })
-      }
-    }
+    }, { kind: 'workspace', project: file, rebuild: body.mode === 'rebuild' }).result
     return sendJson(res, 200, {
       ok: true,
       workspace: file,
@@ -2166,21 +2444,36 @@ async function handleApi(req, res, url) {
   }
 
   if (url.pathname === '/api/symbols') {
+    if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' })
     const project = url.searchParams.get('project') || settings.project
     if (!project) return sendJson(res, 400, { error: 'no project selected' })
     return sendJson(res, 200, await symbolsFor(project))
   }
 
   if (url.pathname === '/api/complete') {
-    const body = await readBody(req)
+    // The editor aborts this fetch as soon as the user types another character.
+    // Propagate that to the UPSTREAM call, otherwise every cancelled keystroke
+    // keeps a cloud request running (and charging) until its own 8s timeout.
+    const disconnect = new AbortController()
+    let clientGone = false
+    res.on('close', () => {
+      if (res.writableEnded) return // normal completion, not a cancellation
+      clientGone = true
+      disconnect.abort()
+    })
+    const reply = (status, value) => (clientGone ? undefined : sendJson(res, status, value))
+
+    // A cancelled keystroke can abort the body upload too; that is not an error
+    // worth a 500 (and writing one to a dead socket throws).
+    const body = await readBody(req).catch(() => ({}))
     const ai = effectiveAi(settings)
     if (ai.mode !== 'openai') {
-      return sendJson(res, 200, { ok: false, error: `ai.mode=${ai.mode} 不支持行内补全`, items: [] })
+      return reply(200, { ok: false, error: `ai.mode=${ai.mode} 不支持行内补全`, items: [] })
     }
-    if (!ai.inline.enabled) return sendJson(res, 200, { ok: false, error: '行内补全已关闭', items: [] })
+    if (!ai.inline.enabled) return reply(200, { ok: false, error: '行内补全已关闭', items: [] })
     const prefix = String(body.prefix ?? '')
     const suffix = String(body.suffix ?? '')
-    if (prefix.trim().length < ai.inline.minPrefixChars) return sendJson(res, 200, { ok: true, text: '', items: [] })
+    if (prefix.trim().length < ai.inline.minPrefixChars) return reply(200, { ok: true, text: '', items: [] })
     // Context budget in tokens (roughly 4 chars per token): three quarters before
     // the cursor, one quarter after — code ahead matters for FIM, but less.
     const budget = Number.isInteger(body.maxPromptTokens) ? body.maxPromptTokens : ai.inline.maxPromptTokens
@@ -2196,11 +2489,43 @@ async function handleApi(req, res, url) {
         ? decideMultiline(multilineMode, { lineBefore, lineAfter })
         : Boolean(body.multiline)
 
-    const cache = cacheFor(`${ai.inline.baseURL || ai.baseURL}|${ai.inline.model || ai.model}`)
-    const hit = cache.get(clippedPrefix.text)
+    const project = body.project || settings.project
+    const contextText = project
+      ? buildCompletionContext({
+          prefix: clippedPrefix.text,
+          suffix: clippedSuffix.text,
+          symbols: (await symbolsFor(project).catch(() => null))?.symbols,
+          maxChars: COMPLETE_CONTEXT_CHARS,
+        })
+      : ''
+
+    // Include the project in the namespace: two different projects can contain
+    // an identical 400-char prefix, and a cached answer from the other file is
+    // worse than no cache at all.
+    const namespace = [
+      project || '',
+      ai.inline.baseURL || ai.baseURL,
+      ai.inline.model || ai.model,
+      ai.inline.apiStyle || 'auto',
+      ai.inline.url || '',
+      ai.inline.maxTokens ?? '',
+      JSON.stringify(ai.inline.stop ?? []),
+      stableHash(contextText),
+    ].join('|')
+    const cache = cacheFor(namespace)
+    const displayUrl = (resolvedCompletionPlans.get(completionPlanKey(ai)) ?? completionPlans(ai)[0]).url
+    const partialMs = Number.isInteger(body.partialMs) ? body.partialMs : ai.inline.partialMs
+    // FIM answers depend on code after the cursor too. Keep prefix-extension
+    // reuse, but never reuse an answer across a different suffix or mode.
+    const cacheContext = stableHash([
+      clippedSuffix.text,
+      multiline ? 'm' : 's',
+      partialMs,
+    ].join('\n'))
+    const hit = cache.get(clippedPrefix.text, { context: cacheContext })
     if (hit) {
       completeStats.hits += 1
-      return sendJson(res, 200, {
+      return reply(200, {
         ok: true,
         text: hit.text,
         cached: true,
@@ -2208,35 +2533,58 @@ async function handleApi(req, res, url) {
         ms: 0,
         multiline,
         model: ai.inline.model || ai.model,
-        url: ai.inline.url || `${ai.inline.baseURL || ai.baseURL}/completions`,
+        url: displayUrl,
         stats: completeStats,
         cache: cache.stats,
       })
     }
 
-    completeStats.requests += 1
-    // Token metering for the completion surface (prefix/suffix are what FIM pays for).
-    completeMeter.pricing = Array.isArray(ai.pricing) ? ai.pricing : DEFAULT_PRICING
-    completeMeter.observeSurface(
-      { model: ai.inline.model || ai.model, baseURL: ai.inline.baseURL || ai.baseURL },
-      [
-        { role: 'prompt', content: clippedPrefix.text },
-        { role: 'suffix', content: clippedSuffix.text },
-      ],
-    )
-    const started = Date.now()
-    const partialMs = Number.isInteger(body.partialMs) ? body.partialMs : ai.inline.partialMs
-    const result = await completeOnce(ai, clippedPrefix.text, clippedSuffix.text, { multiline, partialMs })
-    if (result.usage) completeMeter.observeUsage(result.usage)
-    const ms = Date.now() - started
-    completeStats.lastMs = ms
-    if (!result.ok) completeStats.errors += 1
-    // A PARTIAL answer must never be cached: it would poison later hits with a
-    // truncated completion for the same prefix.
-    else if (!result.partial) cache.put(clippedPrefix.text, result.text)
-    return sendJson(res, 200, {
+    // One shared upstream call per identical (prefix, suffix, mode) triple.
+    const dedupeKey = [
+      namespace,
+      stableHash(clippedPrefix.text),
+      stableHash(clippedSuffix.text),
+      multiline ? 'm' : 's',
+      partialMs,
+    ].join('|')
+    let shared = inflightCompletions.get(dedupeKey)
+    const owner = !shared
+    if (!shared) {
+      shared = (async () => {
+        completeStats.requests += 1
+        // Token metering for the completion surface (prefix/suffix are what FIM pays for).
+        completeMeter.pricing = Array.isArray(ai.pricing) ? ai.pricing : DEFAULT_PRICING
+        completeMeter.observeSurface(
+          { model: ai.inline.model || ai.model, baseURL: ai.inline.baseURL || ai.baseURL },
+          [
+            { role: 'prompt', content: contextText ? `${contextText}\n${clippedPrefix.text}` : clippedPrefix.text },
+            { role: 'suffix', content: clippedSuffix.text },
+          ],
+        )
+        const started = Date.now()
+        const result = await completeOnce(ai, clippedPrefix.text, clippedSuffix.text, {
+          multiline,
+          partialMs,
+          contextText,
+          disconnectSignal: disconnect.signal,
+        })
+        if (result.usage) completeMeter.observeUsage(result.usage)
+        const ms = Date.now() - started
+        completeStats.lastMs = ms
+        if (!result.ok) completeStats.errors += 1
+        // A PARTIAL answer must never be cached: it would poison later hits with a
+        // truncated completion for the same prefix.
+        else if (!result.partial) cache.put(clippedPrefix.text, result.text, cacheContext)
+        return { result, ms }
+      })().finally(() => inflightCompletions.delete(dedupeKey))
+      inflightCompletions.set(dedupeKey, shared)
+    }
+    if (!owner) completeStats.deduped += 1
+    const { result, ms } = await shared
+    return reply(200, {
       ...result,
       cached: false,
+      deduped: !owner,
       ms,
       truncated: clippedPrefix.truncated || clippedSuffix.truncated,
       multiline,
@@ -2419,14 +2767,46 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true, device, project: deviceProjectFields(device), header })
   }
 
+  if (url.pathname === '/api/chat/history') {
+    if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' })
+    const project = url.searchParams.get('project') || settings.project
+    const messages = await historyStoreFor(project).load()
+    return sendJson(res, 200, { ok: true, project: project || '', messages })
+  }
+
+  if (url.pathname === '/api/chat/history/clear') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' })
+    const body = await readBody(req)
+    const project = body.project || settings.project
+    await historyStoreFor(project).clear()
+    return sendJson(res, 200, { ok: true })
+  }
+
   if (url.pathname === '/api/chat') {
     const body = await readBody(req)
+    const disconnect = new AbortController()
+    let clientGone = false
+    res.on('close', () => {
+      if (res.writableEnded) return
+      clientGone = true
+      disconnect.abort()
+    })
     const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
     if (!prompt) return sendJson(res, 400, { error: 'prompt is required' })
     const project = body.project || settings.project
     const ai = effectiveAi(settings)
     const info = project ? await readProjectInfo(project).catch(() => undefined) : undefined
     const skillConfig = settings.skills ?? {}
+    const history = await historyStoreFor(project).load()
+    const saveTurn = async (text) => {
+      if (!text) return
+      // One queued read/modify/write: simultaneous completed turns are appended
+      // in completion order instead of losing one another between load/save.
+      await historyStoreFor(project).append([
+        { role: 'user', content: prompt },
+        { role: 'assistant', content: text },
+      ])
+    }
 
     // SILENT INJECTION: the skill is resolved here, on the server, and rides at the
     // head of the USER turn. The browser sends only what the user typed, so the
@@ -2443,11 +2823,19 @@ async function handleApi(req, res, url) {
 
     if (ai.mode === 'dsh') {
       const toolchain = await inspectToolchain(run).catch(() => undefined)
-      const result = await runAgent(
-        agentPrompt({ prompt: composeUserContent({ skillBlock: skill.block, prompt }), project, toolchain }),
-        info?.projectDir ?? here,
-        undefined,
-      )
+      const prior = history.length
+        ? `[对话历史]\n${history.map((message) => `${message.role === 'user' ? '用户' : '助手'}：${message.content}`).join('\n')}`
+        : ''
+      const script = process.env.KEIL_IDE_DSH ?? join(process.env.LOCALAPPDATA ?? 'C:\\Windows', 'deepseek-harness', 'bin', 'dsh.ps1')
+      const result = await runAgent({
+        script,
+        prompt: agentPrompt({ prompt: composeUserContent({ skillBlock: skill.block, prompt: [prior, prompt].filter(Boolean).join('\n\n') }), project, toolchain }),
+        cwd: info?.projectDir ?? here,
+        timeoutMs: CHAT_TIMEOUT_MS,
+        signal: disconnect.signal,
+      })
+      if (clientGone) return
+      if (result.ok && result.text) await saveTurn(result.text).catch(() => {})
       return sendJson(res, 200, { ...result, skill: skill.name, skillAuto: skill.auto })
     }
 
@@ -2456,6 +2844,7 @@ async function handleApi(req, res, url) {
       .join('\n\n')
     const messages = [
       { role: 'system', content: C51_SYSTEM_PROMPT },
+      ...history,
       { role: 'user', content: composeUserContent({ skillBlock: skill.block, context, prompt }) },
     ]
     // Inline images (base64 data URLs on the OpenAI-compatible `image_url` part).
@@ -2476,12 +2865,15 @@ async function handleApi(req, res, url) {
     // callers (no Accept header) get one JSON response instead.
     const wantsStream = String(req.headers.accept ?? '').includes('text/event-stream') && ai.stream
     if (wantsStream) {
-      const usage = await streamChat(res, ai, messages)
-      if (usage) chatMeter.observeUsage(usage)
+      const outcome = await streamChat(res, ai, messages)
+      if (outcome?.usage) chatMeter.observeUsage(outcome.usage)
+      if (outcome?.text) await saveTurn(outcome.text).catch(() => {})
       return
     }
-    const result = await chatOnce(ai, messages)
+    const result = await chatOnce(ai, messages, disconnect.signal)
+    if (clientGone) return
     if (result.usage) chatMeter.observeUsage(result.usage)
+    if (result.ok && result.text) await saveTurn(result.text).catch(() => {})
     return sendJson(res, 200, { ...result, mode: 'openai', skill: skill.name, skillAuto: skill.auto })
   }
 
@@ -2542,7 +2934,17 @@ async function handleApi(req, res, url) {
       'cache-control': 'no-cache',
       connection: 'keep-alive',
     })
-    const frame = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`)
+    let clientGone = false
+    res.on('close', () => {
+      if (res.writableEnded) return
+      clientGone = true
+      // Losing the UI must not leave an uncontrolled writer holding the COM
+      // port. Closing the modal does NOT close this response and does not cancel.
+      if (activeFlash) activeFlash.cancel()
+    })
+    const frame = (payload) => {
+      if (!clientGone && !res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`)
+    }
     const task = startStcgalFlash({
       python: probe.python,
       port,
@@ -2557,16 +2959,110 @@ async function handleApi(req, res, url) {
       },
     })
     activeFlash = task
-    const outcome = await task.done
-    activeFlash = null
-    frame({ done: outcome })
-    return res.end()
+    try {
+      const outcome = await task.done
+      frame({ done: outcome })
+      return res.end()
+    } finally {
+      if (activeFlash === task) activeFlash = null
+    }
+  }
+
+  /* ---------- Universal MCU Flasher bridge (STC/STM32/ESP/WCH/AVR) ---------- */
+  if (url.pathname === '/api/universal-flash/status') {
+    const [bridge, ports, probes] = await Promise.all([
+      discoverUniversalFlasher(run),
+      listSerialPorts(run),
+      listUniversalProbes(run),
+    ])
+    return sendJson(res, 200, {
+      ...bridge,
+      ports,
+      probes,
+      busy: Boolean(activeFlash),
+    })
+  }
+
+  if (url.pathname === '/api/universal-flash/open-gui') {
+    try {
+      const result = launchUniversalFlasherGui()
+      return sendJson(res, 200, result)
+    } catch (err) {
+      return sendJson(res, 404, { ok: false, error: err.message })
+    }
+  }
+
+  if (url.pathname === '/api/universal-flash/cancel') {
+    const had = Boolean(activeFlash)
+    if (activeFlash) activeFlash.cancel()
+    return sendJson(res, 200, { ok: true, had })
+  }
+
+  if (url.pathname === '/api/universal-flash/start') {
+    if (activeFlash) return sendJson(res, 409, { error: '已有烧录任务在运行' })
+    const body = await readJson(req)
+    const mode = String(body.mode ?? '').trim()
+    if (!mode) return sendJson(res, 400, { error: '缺少 mode 参数' })
+
+    const project = settings.project ?? ''
+    const info = project ? await readProjectInfo(project).catch(() => undefined) : undefined
+    const filePath = String(body.filePath ?? '').trim() || (info?.hexPath ?? '')
+    if (!filePath) return sendJson(res, 400, { error: '缺少固件路径（当前工程也还没有生成 hex）' })
+
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache',
+      connection: 'keep-alive',
+    })
+    let clientGone = false
+    res.on('close', () => {
+      if (res.writableEnded) return
+      clientGone = true
+      if (activeFlash) activeFlash.cancel()
+    })
+    const frame = (payload) => {
+      if (!clientGone && !res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`)
+    }
+
+    const task = startUniversalFlash({
+      mode,
+      filePath,
+      port: body.port ? String(body.port).trim() : '',
+      baud: body.baud ? Number(body.baud) : undefined,
+      target: body.target ? String(body.target).trim() : undefined,
+      address: body.address ? String(body.address).trim() : undefined,
+      transport: body.transport ? String(body.transport).trim() : undefined,
+      programmer: body.programmer ? String(body.programmer).trim() : undefined,
+      handshake: body.handshake ? Number(body.handshake) : undefined,
+      trim: body.trim ? Number(body.trim) : undefined,
+      eepromFile: body.eepromFile ? String(body.eepromFile).trim() : undefined,
+      probeId: body.probeId ? String(body.probeId).trim() : undefined,
+      dryRun: Boolean(body.dryRun),
+      send(event) {
+        if (event.kind === 'progress') frame({ progress: { percent: event.percent, detail: event.detail } })
+        else if (event.kind === 'log') frame({ log: event.text })
+      },
+    })
+    activeFlash = task
+    try {
+      const outcome = await task.done
+      frame({ done: outcome })
+      return res.end()
+    } finally {
+      if (activeFlash === task) activeFlash = null
+    }
   }
 
   return sendJson(res, 404, { error: `unknown api route: ${url.pathname}` })
 }
 
 const server = createServer(async (req, res) => {
+  // Run the Host check before ANY route — static files included — so a rebound
+  // origin cannot reach /api/file or /api/build. The reply is deliberately
+  // generic: it leaks nothing about the port or the received header.
+  if (!isAllowedHost(req.headers.host)) {
+    return sendJson(res, 403, { error: '非法的 Host 头：本机接口只接受回环地址' })
+  }
   const url = new URL(req.url ?? '/', `http://${HOST}:${PORT}`)
   try {
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url)
@@ -2612,3 +3108,19 @@ server.on('error', async (error) => {
 server.listen(PORT, HOST, () => {
   process.stdout.write(`Fixpoint v0.1 (Powered by wangcangxing)  http://${HOST}:${PORT}/  (pid ${process.pid})\n`)
 })
+
+let closePromise = null
+/** Graceful in-process shutdown for Electron; plain CLI users never call it. */
+export function closeServer() {
+  if (closePromise) return closePromise
+  closePromise = new Promise((resolve) => {
+    try {
+      server.close(() => resolve())
+      // An SSE response can otherwise keep the event loop alive after Quit.
+      server.closeAllConnections?.()
+    } catch {
+      resolve()
+    }
+  })
+  return closePromise
+}
