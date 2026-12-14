@@ -27,14 +27,19 @@ const state = {
   dirty: false, // the editor buffer differs from what is already on disk
   editor: null,
   monaco: null,
+  chatAbort: null, // one streaming request at a time; Stop aborts it upstream
 }
 
 /** External-change tracking (another editor, or git, writing into the project). */
 const syncState = { timer: 0, fileMtime: 0, sources: new Map(), busy: false, conflict: false, noticeUntil: 0 }
+let buildPollTimer = 0
+let buildPollGeneration = 0
+let chatHistoryGeneration = 0
 
 /* ---------- tiny helpers ---------- */
 
 const $ = (id) => document.getElementById(id)
+const t = (source, vars) => globalThis.FixpointI18n?.t(source, vars) ?? String(source ?? '')
 
 /** Fetch JSON with a friendly error. */
 async function api(path, options) {
@@ -43,7 +48,7 @@ async function api(path, options) {
   try {
     return JSON.parse(text)
   } catch {
-    throw new Error(`${path} 返回了非 JSON 内容: ${text.slice(0, 200)}`)
+    throw new Error(t('{path} 返回了非 JSON 内容: {text}', { path, text: text.slice(0, 200) }))
   }
 }
 
@@ -89,32 +94,78 @@ function formatTime(iso) {
  * The flag itself stays technical on the wire; only the sentence is plain.
  */
 function encodingNote(form) {
-  return form ? '文件格式检查通过' : '⚠ 文件开头有多余标记，编译器可能报一堆看不懂的错'
+  return form ? t('文件格式检查通过') : t('⚠ 文件开头有多余标记，编译器可能报一堆看不懂的错')
 }
 
 /** Where the previous version went (or why there is none). */
 function backupNote(data) {
-  if (data.backup) return `\n旧版本已备份到: ${data.backup}`
-  if (data.backupEnabled === false) return '\n（这次没备份：备份开关是关的）'
+  if (data.backup) return `\n${t('旧版本已备份到: {path}', { path: data.backup })}`
+  if (data.backupEnabled === false) return `\n${t('（这次没备份：备份开关是关的）')}`
   return ''
 }
 
 /** How the compiler was located, in plain words. */
 function toolchainSourceNote(source) {
   const map = {
-    registry: '自动找到',
-    env: '按环境变量找到',
-    settings: '按设置找到',
-    fallback: '按常见安装位置找到',
+    registry: t('自动找到'),
+    env: t('按环境变量找到'),
+    settings: t('按设置找到'),
+    fallback: t('按常见安装位置找到'),
   }
-  return map[String(source ?? '').toLowerCase()] ?? (source ? `来源: ${source}` : '来源未知')
+  return map[String(source ?? '').toLowerCase()] ?? (source ? t('来源: {source}', { source }) : t('来源未知'))
 }
 
 /** The multiline policy, in plain words. */
 function multilineNote(mode) {
-  if (mode === 'off') return '只补一行'
-  if (mode === 'on') return '允许多行'
-  return '自动判断要不要多行'
+  if (mode === 'off') return t('只补一行')
+  if (mode === 'on') return t('允许多行')
+  return t('自动判断要不要多行')
+}
+
+/* ---------- interface language ---------- */
+
+/** Re-render only app-owned dynamic labels; conversation/model/code text is untouched. */
+function refreshLanguageSensitiveUi() {
+  renderChips()
+  renderTree()
+  renderProblems()
+  renderSymbolChip()
+  renderInlineChip()
+  renderFileChip()
+  renderAiChip(state.ai)
+  renderChatModelChip()
+  if (typeof renderSkillHint === 'function') renderSkillHint()
+  if (typeof loadSkills === 'function') loadSkills()
+  if (typeof loadPresets === 'function') loadPresets()
+  if (typeof refreshTokens === 'function') refreshTokens()
+  if (!$('settings').classList.contains('hidden')) {
+    refreshSkillsAdmin()
+    refreshPresetsAdmin()
+    refreshDiagnostics(state.settings)
+  }
+}
+
+/** Apply immediately, then persist just the UI preference. Roll back on failure. */
+async function setUiLanguage(next, { persist = true } = {}) {
+  const previous = globalThis.FixpointI18n?.language ?? state.settings.ui?.language ?? 'zh'
+  const applied = globalThis.FixpointI18n?.apply(next) ?? (next === 'en' ? 'en' : 'zh')
+  state.settings.ui = { ...(state.settings.ui ?? {}), language: applied }
+  $('ui-language').value = applied
+  $('ui-language').title = ''
+  refreshLanguageSensitiveUi()
+  if (!persist) return applied
+  try {
+    const saved = await post('/api/settings', { ui: { language: applied } })
+    state.settings.ui = { ...(state.settings.ui ?? {}), ...(saved.ui ?? {}) }
+    return applied
+  } catch (error) {
+    const restored = globalThis.FixpointI18n?.apply(previous) ?? previous
+    state.settings.ui = { ...(state.settings.ui ?? {}), language: restored }
+    $('ui-language').value = restored
+    $('ui-language').title = t('语言保存失败，已恢复原设置')
+    refreshLanguageSensitiveUi()
+    return restored
+  }
 }
 
 /* ---------- rendering: toolbar, tree, problems, transcript ---------- */
@@ -130,7 +181,7 @@ function renderChips() {
     chip.className = 'chip ok'
     chip.title = hex.path
   } else {
-    chip.textContent = hex.enabled ? 'hex: 尚未生成' : 'hex: 工程未启用 CreateHexFile'
+    chip.textContent = hex.enabled ? t('hex: 尚未生成') : t('hex: 工程未启用 CreateHexFile')
     chip.className = 'chip bad'
     chip.title = hex.path
   }
@@ -165,11 +216,11 @@ function renderTreeNode(node, depth) {
   label.textContent = node.label
   if (node.kind === 'header' && node.resolved === false) {
     label.classList.add('unresolved')
-    label.title = '未找到该头文件'
+    label.title = t('未找到该头文件')
   }
   if (node.missing) {
     label.classList.add('missing')
-    label.title = '文件不存在'
+    label.title = t('文件不存在')
   } else if (node.path) {
     label.title = node.path
   }
@@ -178,7 +229,7 @@ function renderTreeNode(node, depth) {
   if (node.kind === 'orphan') {
     const tag = document.createElement('span')
     tag.className = 'tag'
-    tag.textContent = '未加入构建'
+    tag.textContent = t('未加入构建')
     row.appendChild(tag)
   }
   if (state.current?.path && node.path && state.current.path.toLowerCase() === node.path.toLowerCase()) {
@@ -202,7 +253,7 @@ function renderTreeNode(node, depth) {
   if (node.kind === 'file' || node.kind === 'header' || node.kind === 'orphan') {
     row.onclick = () => {
       if (node.path) openFileByPath(node.path)
-      else appendMessage('ai', '打开文件', `${node.label} 没有解析到路径（头文件未找到）`)
+      else appendMessage('ai', t('打开文件'), t('{name} 没有解析到路径（头文件未找到）', { name: node.label }))
     }
   }
   return li
@@ -214,17 +265,24 @@ function renderProblems() {
   const build = state.lastBuild
   if (!build || !build.value) {
     $('problem-count').textContent = ''
+    $('pane-problems').classList.add('empty')
     return
   }
   const value = build.value
   const items = [...value.errors, ...value.warnings]
-  $('problem-count').textContent = `${value.errors.length} 错误 / ${value.warnings.length} 警告 · ERRORLEVEL ${value.exitCode} · ${value.status}`
+  $('pane-problems').classList.toggle('empty', items.length === 0)
+  $('problem-count').textContent = t('{errors} 错误 / {warnings} 警告 · ERRORLEVEL {code} · {status}', {
+    errors: value.errors.length,
+    warnings: value.warnings.length,
+    code: value.exitCode,
+    status: value.status,
+  })
   for (const item of items) {
     const li = document.createElement('li')
     li.className = item.severity === 'warning' ? 'warning' : 'error'
     const loc = document.createElement('span')
     loc.className = 'loc'
-    loc.textContent = item.file ? `${item.file}(${item.line})` : '(链接)'
+    loc.textContent = item.file ? `${item.file}(${item.line})` : t('(链接)')
     const msg = document.createElement('span')
     msg.textContent = `${item.severity} ${item.code}: ${item.message}`
     li.append(loc, msg)
@@ -263,13 +321,23 @@ function renderInline(host, text) {
       em.textContent = token.slice(1, -1)
       host.appendChild(em)
     } else {
-      const link = document.createElement('a')
       const labelled = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token)
-      link.textContent = labelled ? labelled[1] : token
-      link.href = labelled ? labelled[2] : token
-      link.target = '_blank'
-      link.rel = 'noreferrer'
-      host.appendChild(link)
+      // Model output is untrusted text, but `href` turns it into an action: a model
+      // that echoes `[点这里](javascript:…)` (or data:/vbscript:) used to get its
+      // payload executed by the app itself. Only real web/mail targets become links;
+      // anything else degrades to the link TEXT, unclickable, so the URL cannot be
+      // armed by a click either.
+      const href = (labelled ? labelled[2] : token).trim()
+      if (!/^(https?:|mailto:)/i.test(href)) {
+        host.appendChild(document.createTextNode(labelled ? labelled[1] : token))
+      } else {
+        const link = document.createElement('a')
+        link.textContent = labelled ? labelled[1] : token
+        link.href = href
+        link.target = '_blank'
+        link.rel = 'noreferrer'
+        host.appendChild(link)
+      }
     }
     last = match.index + token.length
   }
@@ -307,6 +375,13 @@ function renderMarkdown(text) {
         index += 1
       }
       index += 1
+      const block = document.createElement('div')
+      block.className = 'code-block'
+      const copy = document.createElement('button')
+      copy.type = 'button'
+      copy.className = 'code-copy tiny'
+      copy.textContent = t('复制')
+      copy.title = t('复制这段代码')
       const pre = document.createElement('pre')
       const code = document.createElement('code')
       // Render what would actually be written: drop a FILE: marker that the model
@@ -314,7 +389,17 @@ function renderMarkdown(text) {
       const shown = /^(c|c51|cpp|h|hpp|inc|s|a51)$/i.test(language) ? splitFileMarker(body.join('\n')).code : body.join('\n')
       code.textContent = shown
       pre.appendChild(code)
-      fragment.appendChild(pre)
+      block.append(copy, pre)
+      fragment.appendChild(block)
+      copy.onclick = async () => {
+        try {
+          await copyText(shown)
+          copy.textContent = t('已复制')
+        } catch {
+          copy.textContent = t('复制失败')
+        }
+        setTimeout(() => { copy.textContent = t('复制') }, 1200)
+      }
       // Colour it with the editor's own tokenizer when available (best effort).
       if (state.monaco?.editor?.colorize) {
         state.monaco.editor
@@ -403,8 +488,8 @@ function truncationNote() {
   note.className = 'md-note'
   const cap = state.ai?.maxTokens
   note.textContent = cap
-    ? `⚠ 回答到提供方的长度上限被截断了（本次最多 ${cap} 个词元；可在"设置 → AI 后端"里调大"聊天最多生成"）`
-    : '⚠ 回答被提供方按自身的长度上限截断了（本地没有设词元上限；可把"输出字符上限"调大，或检查模型的最大输出）'
+    ? t('⚠ 回答到提供方的长度上限被截断了（本次最多 {cap} 个词元；可在"设置 → AI 后端"里调大"聊天最多生成"）', { cap })
+    : t('⚠ 回答被提供方按自身的长度上限截断了（本地没有设词元上限；可把"输出字符上限"调大，或检查模型的最大输出）')
   return note
 }
 
@@ -412,7 +497,7 @@ function truncationNote() {
 function charLimitNote({ limit = 0, chars = 0 } = {}) {
   const note = document.createElement('div')
   note.className = 'md-note'
-  note.textContent = `⏹ 已达到输出字符上限（${chars} / ${limit} 字，思考与正文合计），已强制结束并断开上游。可在「设置 → AI 后端 → 输出字符上限」调大，或设为 0 不限。`
+  note.textContent = t('⏹ 已达到输出字符上限（{chars} / {limit} 字，思考与正文合计），已强制结束并断开上游。可在「设置 → AI 后端 → 输出字符上限」调大，或设为 0 不限。', { chars, limit })
   return note
 }
 
@@ -435,7 +520,7 @@ function ensureThinkBlock(box) {
 function setThinkText(box, text) {
   ensureThinkBlock(box)
   box.thinkPre.textContent = text
-  box.thinkSummary.textContent = `思考过程（${text.length} 字，点击展开/收起）`
+  box.thinkSummary.textContent = t('思考过程（{chars} 字，点击展开/收起）', { chars: text.length })
 }
 
 /**
@@ -451,16 +536,21 @@ function emptyReplyNote({ reasoning = '', finishReason = '', usage = null, maxTo
   note.className = 'md-note'
   if (reasoning) {
     const completion = Number(usage?.completion_tokens ?? 0)
-    const capText = maxTokens > 0 ? `本次词元上限 ${maxTokens}` : '本次没有设词元上限（0 = 不限）'
-    note.textContent =
-      `上游只返回了思考过程，没有正文（思考 ${reasoning.length} 字` +
-      `${completion ? `，上游报告生成 ${completion} 个词元` : ''}` +
-      `${finishReason ? `，finish_reason=${finishReason}` : ''}）。${capText}；` +
-      '如果词元也不限，那就是提供方/网关只回了 reasoning_content，或模型输出被上游截断——可把「输出字符上限」调大后重试。'
+    const capText = maxTokens > 0 ? t('本次词元上限 {value}', { value: maxTokens }) : t('本次没有设词元上限（0 = 不限）')
+    note.textContent = t(
+      '上游只返回了思考过程，没有正文（思考 {chars} 字{completion}{finish}）。{cap}；如果词元也不限，那就是提供方/网关只回了 reasoning_content，或模型输出被上游截断——可把「输出字符上限」调大后重试。',
+      {
+        chars: reasoning.length,
+        completion: completion ? t('，上游报告生成 {count} 个词元', { count: completion }) : '',
+        finish: finishReason ? `，finish_reason=${finishReason}` : '',
+        cap: capText,
+      },
+    )
   } else {
-    note.textContent =
-      `上游返回了空回复（HTTP 200，但 content 为空${finishReason ? `，finish_reason=${finishReason}` : ''}）。` +
-      '检查：该模型是否支持 /chat/completions；网关是否把正文放进了 reasoning_content；或输出上限太小。'
+    note.textContent = t(
+      '上游返回了空回复（HTTP 200，但 content 为空{finish}）。检查：该模型是否支持 /chat/completions；网关是否把正文放进了 reasoning_content；或输出上限太小。',
+      { finish: finishReason ? `，finish_reason=${finishReason}` : '' },
+    )
   }
   return note
 }
@@ -492,6 +582,131 @@ function appendMessage(kind, title, text) {
   return box
 }
 
+/**
+ * Per-frame renderer for a streaming markdown bubble.
+ *
+ * The old code called `setBody(full)` every 120ms, i.e. re-parsed the WHOLE answer
+ * and rebuilt every node each frame. Once an answer reached a few thousand chars the
+ * second half of the stream spent every frame rebuilding DOM that had already been
+ * there — the transcript crawled — and swapping the nodes threw away the user's
+ * text selection and inner scroll position.
+ *
+ * `stream-blocks.mjs` cuts the text at the last blank line that is NOT inside an open
+ * ``` fence. Everything before that cut is final (it can only grow), so it is
+ * rendered once into `.md-stable` and only appended to. The remainder is rebuilt in
+ * `.md-tail` per frame, which makes the per-frame cost follow the length of the last
+ * block instead of the length of the answer.
+ *
+ * `full` is the only input: a shorter or rewritten text (the `done` frame carries the
+ * server's final text) restarts the stable half instead of appending a stale prefix.
+ * The final whole-text render is still `box.setBody(full)` — that is what keeps the
+ * end-of-answer notes and the final layout exactly as before.
+ */
+function createStreamRenderer(box) {
+  let renderedStable = ''
+  let hosts = null
+  const ensureHosts = () => {
+    // `hosts` can be dropped by box.setBody (error text, final render): rebuild then.
+    if (hosts && hosts.tail.parentNode === box.bodyEl) return hosts
+    box.bodyEl.textContent = ''
+    const stable = document.createElement('div')
+    stable.className = 'md-stable'
+    const tail = document.createElement('div')
+    tail.className = 'md-tail'
+    box.bodyEl.append(stable, tail)
+    renderedStable = ''
+    hosts = { stable, tail }
+    return hosts
+  }
+  return (full) => {
+    const split = window.__streamBlocks?.splitStreamBlocks
+    if (typeof split !== 'function') {
+      // The splitter is a deferred module and may simply never arrive: fall back to
+      // the old whole-text path rather than leaving the answer blank.
+      box.setBody(full)
+      return
+    }
+    const { stable, tail } = split(full)
+    const target = ensureHosts()
+    if (stable !== renderedStable) {
+      if (stable.startsWith(renderedStable)) {
+        target.stable.appendChild(renderMarkdown(stable.slice(renderedStable.length)))
+      } else {
+        target.stable.textContent = ''
+        target.stable.appendChild(renderMarkdown(stable))
+      }
+      renderedStable = stable
+    }
+    target.tail.textContent = ''
+    target.tail.appendChild(renderMarkdown(tail))
+  }
+}
+
+/** Clipboard API with a fallback for desktop shells that deny permission. */
+async function copyText(text) {
+  const value = String(text ?? '')
+  if (!value) throw new Error(t('没有可复制的内容'))
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(value)
+  const helper = document.createElement('textarea')
+  helper.value = value
+  helper.style.position = 'fixed'
+  helper.style.opacity = '0'
+  document.body.appendChild(helper)
+  helper.select()
+  const copied = document.execCommand?.('copy')
+  helper.remove()
+  if (!copied) throw new Error(t('剪贴板不可用'))
+}
+
+/** Abort only the current chat; completion requests have their own cancellation. */
+function stopChat() {
+  if (!state.chatAbort) return
+  state.chatAbort.abort()
+}
+
+function resetChatButtons() {
+  $('btn-stop-chat').disabled = true
+  $('btn-send').disabled = false
+  $('btn-send').textContent = t('发送')
+}
+
+function clearChat() {
+  if (state.chatAbort && !confirm(t('正在生成回复，确定清空并停止吗？'))) return
+  chatHistoryGeneration += 1
+  stopChat()
+  state.chatAbort = null
+  resetChatButtons()
+  $('transcript').textContent = ''
+  state.lastReply = ''
+  $('btn-apply').disabled = true
+  closeDiff()
+  post('/api/chat/history/clear', {}).catch(() => {})
+}
+
+/** Restore the selected project's text-only conversation from the host. */
+async function loadChatHistory(project) {
+  const generation = ++chatHistoryGeneration
+  if (state.chatAbort) stopChat()
+  state.chatAbort = null
+  resetChatButtons()
+  $('transcript').textContent = ''
+  state.lastReply = ''
+  $('btn-apply').disabled = true
+  closeDiff()
+  const data = await api(`/api/chat/history?project=${encodeURIComponent(project ?? '')}`).catch(() => null)
+  // Switching projects twice must not let a slow first request paint project A's
+  // conversation into project B's panel.
+  if (generation !== chatHistoryGeneration || (state.settings.project ?? '') !== (project ?? '')) return
+  for (const message of data?.messages ?? []) {
+    if (message.role === 'user') appendMessage('user', t('我'), message.content)
+    else if (message.role === 'assistant' && message.content) {
+      appendMessage('ai', t('AI · 历史记录'), message.content)
+      state.lastReply = message.content
+    }
+  }
+  $('btn-apply').disabled = !extractCodeBlock(state.lastReply)
+}
+
 /** Show which AI backend the panel will use. */
 function renderAiChip(ai) {
   const chip = $('ai-chip')
@@ -501,15 +716,15 @@ function renderAiChip(ai) {
   }
   chip.textContent =
     ai.mode === 'openai'
-      ? `${ai.model || '(未设模型)'} @ ${ai.baseURL}${ai.apiKeySet ? ' 🔑' : ' (无密钥)'}`
-      : '本机 DSH headless'
-  chip.title = ai.mode === 'openai' ? 'OpenAI 兼容接口' : 'dsh --profile headless（一次性）'
+      ? `${ai.model || t('(未设模型)')} @ ${ai.baseURL}${ai.apiKeySet ? ' 🔑' : ` ${t('(无密钥)')}`}`
+      : t('本机 DSH headless')
+  chip.title = ai.mode === 'openai' ? t('OpenAI 兼容接口') : t('dsh --profile headless（一次性）')
 }
 
 /* ---------- chat-side model + reasoning picker ---------- */
 
 /** How the four catalogue ids read in the UI. */
-const EFFORT_TEXT = { off: '默认', low: 'Low', high: 'High', max: 'Max' }
+const EFFORT_TEXT = () => ({ off: t('默认'), low: 'Low', high: 'High', max: 'Max' })
 
 /** The model the chat footer button currently points at. */
 function chatModelEntry() {
@@ -523,11 +738,11 @@ function renderChatModelChip() {
   if (!button) return
   const entry = chatModelEntry()
   button.textContent = entry
-    ? `${entry.label || entry.model || '未命名模型'} · ${EFFORT_TEXT[entry.reasoningEffort] ?? '默认'}`
-    : '模型'
+    ? `${entry.label || entry.model || t('未命名模型')} · ${EFFORT_TEXT()[entry.reasoningEffort] ?? t('默认')}`
+    : t('模型')
   button.title = entry
-    ? [entry.baseURL, entry.model, entry.contextWindow ? `上下文 ${entry.contextWindow}` : '', '点击切换模型与推理等级'].filter(Boolean).join('\n')
-    : '在设置 → AI 后端里添加模型'
+    ? [entry.baseURL, entry.model, entry.contextWindow ? t('上下文 {value}', { value: entry.contextWindow }) : '', t('点击切换模型与推理等级')].filter(Boolean).join('\n')
+    : t('在设置 → AI 后端里添加模型')
 }
 
 function closeChatModelMenu() {
@@ -566,24 +781,24 @@ function openChatModelMenu() {
   const button = $('btn-model-picker')
   const entry = chatModelEntry()
   menu.textContent = ''
-  menu.appendChild(modelMenuGroup('模型'))
-  if (!(state.chatModels ?? []).length) menu.appendChild(modelMenuGroup('（还没有模型：设置 → AI 后端 → 添加）'))
+  menu.appendChild(modelMenuGroup(t('模型')))
+  if (!(state.chatModels ?? []).length) menu.appendChild(modelMenuGroup(t('（还没有模型：设置 → AI 后端 → 添加）')))
   for (const model of state.chatModels ?? []) {
     menu.appendChild(
       modelMenuItem({
-        text: model.label || model.model || '未命名模型',
+        text: model.label || model.model || t('未命名模型'),
         meta: model.label ? model.model : '',
         active: model.id === state.chatModelId,
         onPick: () => pickChatModel(model.id),
       }),
     )
   }
-  menu.appendChild(modelMenuGroup('推理等级'))
+  menu.appendChild(modelMenuGroup(t('推理等级')))
   for (const effort of ['off', 'low', 'high', 'max']) {
     menu.appendChild(
       modelMenuItem({
-        text: EFFORT_TEXT[effort],
-        meta: effort === 'off' ? '不发送' : effort === 'max' ? '按 high 发送' : '',
+        text: EFFORT_TEXT()[effort],
+        meta: effort === 'off' ? t('不发送') : effort === 'max' ? t('按 high 发送') : '',
         active: (entry?.reasoningEffort ?? 'off') === effort,
         onPick: () => pickChatEffort(effort),
       }),
@@ -617,12 +832,12 @@ function applyChatModelState(data) {
 async function pickChatModel(id) {
   const data = await post('/api/models/select', { id }).catch((error) => ({ error: error.message }))
   if (data.error) {
-    appendMessage('err', '切换模型', data.error)
+    appendMessage('err', t('切换模型'), data.error)
     return
   }
   applyChatModelState(data)
   closeChatModelMenu()
-  appendMessage('ai', '已切换模型', (data.models ?? []).find((entry) => entry.id === id)?.model ?? id)
+  appendMessage('ai', t('已切换模型'), (data.models ?? []).find((entry) => entry.id === id)?.model ?? id)
 }
 
 async function pickChatEffort(effort) {
@@ -630,7 +845,7 @@ async function pickChatEffort(effort) {
   if (!entry) return
   const data = await post('/api/models/select', { id: entry.id, reasoningEffort: effort }).catch((error) => ({ error: error.message }))
   if (data.error) {
-    appendMessage('err', '切换推理等级', data.error)
+    appendMessage('err', t('切换推理等级'), data.error)
     return
   }
   applyChatModelState(data)
@@ -667,7 +882,7 @@ async function prepareImage(file) {
   const mime = dataUrl.slice(5, dataUrl.indexOf(';'))
   return {
     id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    name: file.name || '粘贴的图片',
+    name: file.name || t('粘贴的图片'),
     mime,
     width,
     height,
@@ -681,7 +896,7 @@ async function addChatImages(files) {
   if (!list.length) return
   const room = IMAGE_MAX_COUNT - state.chatImages.length
   if (room <= 0) {
-    appendMessage('err', '图片', `一次最多 ${IMAGE_MAX_COUNT} 张图片`)
+    appendMessage('err', t('图片'), t('一次最多 {count} 张图片', { count: IMAGE_MAX_COUNT }))
     return
   }
   const added = []
@@ -690,7 +905,7 @@ async function addChatImages(files) {
     if (prepared) added.push(prepared)
   }
   if (!added.length) {
-    appendMessage('err', '图片', '这张图读不出来（格式不支持或文件损坏）')
+    appendMessage('err', t('图片'), t('这张图读不出来（格式不支持或文件损坏）'))
     return
   }
   state.chatImages = [...state.chatImages, ...added]
@@ -713,7 +928,7 @@ function renderChatImages() {
     label.textContent = `${image.name.length > 14 ? `${image.name.slice(0, 12)}…` : image.name} ${image.width}×${image.height}`
     const remove = document.createElement('button')
     remove.textContent = '×'
-    remove.title = '移除这张图片'
+    remove.title = t('移除这张图片')
     remove.onclick = () => {
       state.chatImages = state.chatImages.filter((item) => item.id !== image.id)
       renderChatImages()
@@ -725,7 +940,7 @@ function renderChatImages() {
   if (state.chatImages.length && chatModelEntry()?.supportsImages !== true) {
     const warn = document.createElement('div')
     warn.className = 'chip-img warn'
-    warn.textContent = '当前模型未标注支持图片；如果上游报错，请在设置里换成视觉模型'
+    warn.textContent = t('当前模型未标注支持图片；如果上游报错，请在设置里换成视觉模型')
     host.appendChild(warn)
   }
 }
@@ -735,9 +950,10 @@ function renderChatImages() {
 async function loadProject(project, { keepFile = false } = {}) {
   const target = project || state.settings.project
   if (!target) return
+  const projectChanged = !state.info || String(state.settings.project).toLowerCase() !== String(target).toLowerCase()
   const data = await api(`/api/project?project=${encodeURIComponent(target)}`)
   if (data.error) {
-    appendMessage('err', '工程', data.error)
+    appendMessage('err', t('工程'), data.error)
     return
   }
   state.settings.project = target
@@ -752,6 +968,7 @@ async function loadProject(project, { keepFile = false } = {}) {
   renderSymbolChip()
   renderTree()
   await loadSkills()
+  if (projectChanged) await loadChatHistory(target)
   const firstSource =
     data.sources.declared.find((n) => /\.c$/i.test(n)) || data.sources.declared[0] || data.sources.onDisk[0]
   // `keepFile` is for refreshes triggered by an external change: reopening the
@@ -765,7 +982,7 @@ async function openFileByPath(path) {
     `/api/file?project=${encodeURIComponent(state.settings.project)}&path=${encodeURIComponent(path)}`,
   )
   if (data.error) {
-    appendMessage('err', '打开文件', `${path}\n${data.error}`)
+    appendMessage('err', t('打开文件'), `${path}\n${data.error}`)
     return undefined
   }
   state.current = { name: baseName(data.path), path: data.path, text: data.text }
@@ -798,7 +1015,7 @@ async function saveCurrent() {
     text,
   })
   if (data.error) {
-    appendMessage('err', '保存失败', data.error)
+    appendMessage('err', t('保存失败'), data.error)
     return
   }
   state.current.text = text
@@ -807,20 +1024,48 @@ async function saveCurrent() {
   renderFileChip()
   appendMessage(
     'ai',
-    `已保存 ${baseName(data.path)}`,
-    `${data.bytes} 字节 · ${encodingNote(data.bomFree)}${backupNote(data)}`,
+    t('已保存 {name}', { name: baseName(data.path) }),
+    `${t('{bytes} 字节', { bytes: data.bytes })} · ${encodingNote(data.bomFree)}${backupNote(data)}`,
   )
+}
+
+function startBuildProgress(button, label) {
+  if (buildPollTimer) return
+  const generation = ++buildPollGeneration
+  buildPollTimer = -1 // reserved while the first request is in flight
+  const poll = async () => {
+    const data = await api('/api/build/status').catch(() => null)
+    // A stopped or superseded poll must never schedule another timer.
+    if (generation !== buildPollGeneration) return
+    if (data) {
+      button.textContent = data.active || !data.queued
+        ? t('{label}中…', { label })
+        : t('排队中（{count}）…', { count: data.queued })
+      button.title = data.current ? `${t(data.current.kind === 'workspace' ? '工作区' : '工程')}：${data.current.project}` : ''
+    }
+    // Schedule only after the previous request settles: no overlapping polls,
+    // no out-of-order status updates, and no timer leak after a network error.
+    buildPollTimer = setTimeout(poll, 600)
+  }
+  poll()
+}
+
+function stopBuildProgress() {
+  buildPollGeneration += 1
+  if (buildPollTimer) clearTimeout(buildPollTimer)
+  buildPollTimer = 0
 }
 
 async function build(mode) {
   const button = $('btn-build')
   button.disabled = true
-  button.textContent = '编译中…'
+  button.textContent = t('编译中…')
+  startBuildProgress(button, t('编译'))
   try {
     const data = await post('/api/build', { project: state.settings.project, mode })
     state.lastBuild = data
     if (data.error) {
-      appendMessage('err', '编译失败', data.error)
+      appendMessage('err', t('编译失败'), data.error)
     } else {
       state.hex = data.hex || state.hex
       renderChips()
@@ -828,22 +1073,24 @@ async function build(mode) {
       const value = data.value
       appendMessage(
         value.errorCount ? 'err' : 'ai',
-        `编译 ${value.mode} → ${value.status} (ERRORLEVEL ${value.exitCode})`,
+        t('编译 {mode} → {status} (ERRORLEVEL {code})', { mode: value.mode, status: value.status, code: value.exitCode }),
         [
           value.programSize,
           value.summary,
           value.translated.length ? `translated: ${value.translated.join(', ')}` : '',
-          `${value.errorCount} 错误 / ${value.warningCount} 警告`,
+          t('{errors} 错误 / {warnings} 警告', { errors: value.errorCount, warnings: value.warningCount }),
         ]
           .filter(Boolean)
           .join('\n'),
       )
     }
   } catch (error) {
-    appendMessage('err', '编译异常', error.message)
+    appendMessage('err', t('编译异常'), error.message)
   } finally {
+    stopBuildProgress()
     button.disabled = false
-    button.innerHTML = '编译 <kbd>F7</kbd>'
+    button.innerHTML = `${t('编译')} <kbd>F7</kbd>`
+    button.title = ''
   }
 }
 
@@ -866,7 +1113,7 @@ function fillSelect(select, items, selected) {
 function flashLog(text) {
   const box = $('flash-log')
   if (!box) return
-  const now = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+  const now = new Date().toLocaleTimeString(globalThis.FixpointI18n?.language === 'en' ? 'en-GB' : 'zh-CN', { hour12: false })
   box.textContent += `[${now}] ${text}\n`
   box.scrollTop = box.scrollHeight
 }
@@ -880,20 +1127,20 @@ function flashProgress(percent, detail) {
 function flashStartUi(running) {
   $('btn-flash-start').disabled = running
   $('btn-flash-cancel').disabled = !running
-  $('btn-flash-start').textContent = running ? '烧录中…' : '开始烧录'
+  $('btn-flash-start').textContent = running ? t('烧录中…') : t('开始烧录')
 }
 
 /** GET /api/flash/status → refresh engine chip, COM list and remembered choices. */
 async function refreshFlashStatus({ resetLog = false } = {}) {
   const data = await api('/api/flash/status').catch((error) => ({ error: error.message }))
   if (data.error) {
-    $('flash-engine').textContent = '引擎: 检查失败'
+    $('flash-engine').textContent = t('引擎: 检查失败')
     $('flash-engine').className = 'chip bad'
-    flashLog(`状态检查失败: ${data.error}`)
+    flashLog(t('状态检查失败: {error}', { error: data.error }))
     return data
   }
   const engine = $('flash-engine')
-  engine.textContent = data.stcgal ? `引擎: stcgal ${data.stcgal}` : '引擎: 未找到（设置 → 烧录）'
+  engine.textContent = data.stcgal ? t('引擎: stcgal {version}', { version: data.stcgal }) : t('引擎: 未找到（设置 → 烧录）')
   engine.className = `chip ${data.stcgal ? 'ok' : 'bad'}`
   engine.title = [data.python, ...(data.tried ?? [])].filter(Boolean).join('\n')
   fillSelect($('flash-port'), (data.ports ?? []).map((port) => ({ value: port.port, text: `${port.port} — ${port.name}` })), data.flash?.port)
@@ -902,11 +1149,11 @@ async function refreshFlashStatus({ resetLog = false } = {}) {
   $('flash-autoreset').checked = data.flash?.autoreset === true
   if (data.busy) {
     flashStartUi(true)
-    $('flash-status').textContent = '烧录任务仍在进行（关闭弹层期间不会续传日志）'
+    $('flash-status').textContent = t('烧录任务仍在进行（关闭弹层期间不会续传日志）')
     $('flash-tip').classList.add('danger')
   } else if (resetLog) {
     flashStartUi(false)
-    $('flash-status').textContent = '准备就绪'
+    $('flash-status').textContent = t('准备就绪')
     $('flash-tip').classList.remove('danger')
     $('flash-log').textContent = ''
   }
@@ -931,8 +1178,8 @@ async function consumeFlashStream(response) {
   let buffer = ''
   const handle = (payload) => {
     if (payload.status) {
-      $('flash-status').textContent = payload.status
-      $('flash-tip').classList.toggle('danger', /等待|冷启动|断电/.test(payload.status))
+      $('flash-status').textContent = t(payload.status)
+      $('flash-tip').classList.toggle('danger', /等待|冷启动|断电|wait|cold|power/i.test(payload.status))
       flashLog(payload.status)
     }
     if (payload.progress) flashProgress(payload.progress.percent, payload.progress.detail)
@@ -940,13 +1187,15 @@ async function consumeFlashStream(response) {
     if (payload.done) {
       flashProgress(payload.done.success ? 100 : $('flash-percent').textContent.replace('%', ''), '')
       if (payload.done.success) {
-        $('flash-status').textContent = '🎉 烧录成功'
+        $('flash-status').textContent = t('🎉 烧录成功')
         $('flash-status').style.color = 'var(--ok)'
       } else {
-        $('flash-status').textContent = payload.done.cancelled ? '已中止' : `烧录失败: ${payload.done.error ?? `exit ${payload.done.exitCode}`}`
+        $('flash-status').textContent = payload.done.cancelled
+          ? t('已中止')
+          : t('烧录失败: {error}', { error: payload.done.error ?? `exit ${payload.done.exitCode}` })
         $('flash-status').style.color = 'var(--err)'
       }
-      flashLog(payload.done.success ? '烧录完成，芯片已运行' : JSON.stringify(payload.done))
+      flashLog(payload.done.success ? t('烧录完成，芯片已运行') : JSON.stringify(payload.done))
     }
   }
   for (;;) {
@@ -979,46 +1228,68 @@ async function consumeFlashStream(response) {
 }
 
 async function startFlash() {
+  const mode = $('flash-mode')?.value || 'stc-native'
   const port = $('flash-port').value
   if (!state.settings.project) {
-    flashLog('没有打开工程：先新建或打开一个 .uvproj')
+    flashLog(t('没有打开工程：先新建或打开一个 .uvproj'))
     return
   }
-  if (!state.flashStatus?.stcgal) {
-    flashLog('没有找到 stcgal：先 pip install stcgal，或在 设置 → 烧录 里指定 Python 路径')
+  if (mode === 'stc-native') {
+    if (!state.flashStatus?.stcgal) {
+      flashLog(t('没有找到 stcgal：先 pip install stcgal，或在 设置 → 烧录 里指定 Python 路径'))
+      return
+    }
+    if (!port) {
+      flashLog(t('未选择 COM 口：点「刷新」扫描串口'))
+      return
+    }
+  } else if (['c51', 'stm32-isp', 'esp', 'avr'].includes(mode) && !port) {
+    flashLog(t('未选择 COM 口：点「刷新」扫描串口'))
     return
   }
-  if (!port) {
-    flashLog('未选择 COM 口：点「刷新」扫描串口')
-    return
-  }
+
   // Nothing writes to hardware until this exact button click reaches the POST.
   flashStartUi(true)
   $('flash-status').style.color = ''
   $('flash-log').textContent = ''
-  flashLog(`开始烧录: ${port} · ${$('flash-baud').value} · ${$('flash-protocol').value}`)
+  const target = $('flash-target')?.value?.trim() || ''
+  flashLog(t('开始烧录: {port} · {baud} · {protocol}', {
+    port: port || mode,
+    baud: $('flash-baud').value,
+    protocol: mode === 'stc-native' ? $('flash-protocol').value : `${mode}${target ? ` (${target})` : ''}`,
+  }))
   try {
-    const response = await fetch('/api/flash/start', {
+    const endpoint = mode === 'stc-native' ? '/api/flash/start' : '/api/universal-flash/start'
+    const payload = mode === 'stc-native'
+      ? {
+          project: state.settings.project,
+          port,
+          baud: Number($('flash-baud').value) || 115200,
+          protocol: $('flash-protocol').value,
+          autoreset: $('flash-autoreset').checked,
+        }
+      : {
+          project: state.settings.project,
+          mode,
+          port,
+          baud: Number($('flash-baud').value) || 115200,
+          target: target || undefined,
+        }
+    const response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
-      body: JSON.stringify({
-        project: state.settings.project,
-        port,
-        baud: Number($('flash-baud').value) || 115200,
-        protocol: $('flash-protocol').value,
-        autoreset: $('flash-autoreset').checked,
-      }),
+      body: JSON.stringify(payload),
     })
     if (!String(response.headers.get('content-type') ?? '').includes('text/event-stream')) {
       const data = await response.json().catch(() => ({}))
-      flashLog(`烧录未开始: ${data.error ?? `HTTP ${response.status}`}`)
+      flashLog(t('烧录未开始: {error}', { error: data.error ?? `HTTP ${response.status}` }))
       flashStartUi(false)
       return
     }
     await consumeFlashStream(response)
     state.flashStatus = await refreshFlashStatus({ resetLog: false })
   } catch (error) {
-    flashLog(`烧录异常: ${error.message}`)
+    flashLog(t('烧录异常: {error}', { error: error.message }))
   } finally {
     flashStartUi(false)
   }
@@ -1026,11 +1297,11 @@ async function startFlash() {
 
 async function cancelFlash() {
   $('btn-flash-cancel').disabled = true
-  $('btn-flash-cancel').textContent = '中止中…'
+  $('btn-flash-cancel').textContent = t('中止中…')
   const result = await post('/api/flash/cancel').catch((error) => ({ error: error.message }))
-  if (result.error) flashLog(`中止请求失败: ${result.error}`)
-  else flashLog(result.cancelled ? '已发出中止请求' : '当前没有正在进行的烧录')
-  $('btn-flash-cancel').textContent = '中止'
+  if (result.error) flashLog(t('中止请求失败: {error}', { error: result.error }))
+  else flashLog(result.cancelled ? t('已发出中止请求') : t('当前没有正在进行的烧录'))
+  $('btn-flash-cancel').textContent = t('中止')
 }
 
 /* ---------- AI panel ---------- */
@@ -1038,13 +1309,13 @@ async function cancelFlash() {
 /** What is attached to the outgoing request — as ONE short line for the transcript. */
 function describeAttachments() {
   const bits = []
-  if ($('ctx-file').checked && state.current) bits.push(`当前文件 ${state.current.name}`)
+  if ($('ctx-file').checked && state.current) bits.push(t('当前文件 {name}', { name: state.current.name }))
   if ($('ctx-errors').checked && state.lastBuild?.value) {
     const items = [...(state.lastBuild.value.errors ?? []), ...(state.lastBuild.value.warnings ?? [])]
-    if (items.length) bits.push(`编译信息 ${items.length} 条`)
+    if (items.length) bits.push(t('编译信息 {count} 条', { count: items.length }))
   }
-  if (state.chatImages.length) bits.push(`图片 ${state.chatImages.length} 张`)
-  return bits.length ? `（已附带：${bits.join(' · ')}）` : ''
+  if (state.chatImages.length) bits.push(t('图片 {count} 张', { count: state.chatImages.length }))
+  return bits.length ? t('（已附带：{items}）', { items: bits.join(' · ') }) : ''
 }
 
 function buildPrompt(userText) {
@@ -1066,15 +1337,15 @@ function buildPrompt(userText) {
   return parts.filter(Boolean).join('\n\n')
 }
 
-const SKILL_SOURCE_LABEL = {
-  'project-ide': '工程',
-  'project-dsh': '工程·DSH',
-  'project-agents': '工程·agents',
-  custom: '自定义',
-  'user-ide': '用户',
-  'user-dsh': '用户·DSH',
-  bundled: '内置',
-}
+const SKILL_SOURCE_LABEL = () => ({
+  'project-ide': t('工程'),
+  'project-dsh': t('工程·DSH'),
+  'project-agents': t('工程·agents'),
+  custom: t('自定义'),
+  'user-ide': t('用户'),
+  'user-dsh': t('用户·DSH'),
+  bundled: t('内置'),
+})
 
 /**
  * Load the skill catalog for the current project.
@@ -1089,22 +1360,22 @@ async function loadSkills() {
   const previous = select.value
   const data = await api(`/api/skills?project=${encodeURIComponent(state.settings.project ?? '')}`).catch(() => null)
   if (!data || (data.complete === false && select.options.length > 1)) {
-    select.title = '技能目录暂时不完整，已保留上一次的结果'
+    select.title = t('技能目录暂时不完整，已保留上一次的结果')
     return
   }
   select.textContent = ''
   const none = document.createElement('option')
   none.value = ''
-  none.textContent = '（自动匹配）'
+  none.textContent = t('（自动匹配）')
   select.appendChild(none)
   for (const skill of data.skills ?? []) {
     if (!skill.invocation?.userInvocable) continue
     const option = document.createElement('option')
     option.value = skill.name
-    const where = SKILL_SOURCE_LABEL[skill.source] ?? skill.source
-    const modelOnly = skill.invocation?.modelInvocable === false ? '·仅用户' : ''
+    const where = SKILL_SOURCE_LABEL()[skill.source] ?? skill.source
+    const modelOnly = skill.invocation?.modelInvocable === false ? t('·仅用户') : ''
     option.textContent = `${skill.name}（${where}${modelOnly}）`
-    option.title = [skill.description, skill.whenToUse ? `适用场景: ${skill.whenToUse}` : '', skill.path ?? '']
+    option.title = [skill.description, skill.whenToUse ? t('适用场景: {text}', { text: skill.whenToUse }) : '', skill.path ?? '']
       .filter(Boolean)
       .join('\n')
     select.appendChild(option)
@@ -1128,6 +1399,7 @@ function renderSkillHint() {
 }
 
 async function send() {
+  if (state.chatAbort) return
   // `/skill-name rest…` picks a skill for this one message (Continue-style slash
   // command); otherwise the picker decides.
   const typed = $('prompt').value.trim()
@@ -1156,17 +1428,21 @@ async function send() {
   // to the user turn, so neither this composer nor the transcript carries skill
   // text or a skill marker. "静默注入" is a server-side property here.
   const attachmentNote = describeAttachments()
-  appendMessage('user', '我', attachmentNote ? `${userText}\n${attachmentNote}` : userText)
+  appendMessage('user', t('我'), attachmentNote ? `${userText}\n${attachmentNote}` : userText)
   $('prompt').value = ''
   const button = $('btn-send')
   button.disabled = true
-  button.textContent = '思考中…'
+  button.textContent = t('思考中…')
+  const controller = new AbortController()
+  state.chatAbort = controller
+  $('btn-stop-chat').disabled = false
   const ai = state.ai ?? {}
   try {
     const response = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
       body: JSON.stringify({ prompt, project: state.settings.project, skill, images }),
+      signal: controller.signal,
     })
     const type = response.headers.get('content-type') ?? ''
     // The request already carries them; clear the composer so the next message does
@@ -1176,7 +1452,9 @@ async function send() {
 
     // Streaming path (OpenAI-compatible backend): render tokens as they arrive.
     if (type.includes('text/event-stream')) {
-      const box = appendMessage('ai', `AI（流式 · ${ai.model || 'openai'}）`, '')
+      const box = appendMessage('ai', t('AI（流式 · {model}）', { model: ai.model || 'openai' }), '')
+      // Incremental: appends finished blocks, re-renders only the last open one.
+      const renderStreaming = createStreamRenderer(box)
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
@@ -1189,7 +1467,7 @@ async function send() {
       const handlePayload = (payload) => {
         if (payload.error) {
           box.className = 'msg err'
-          box.setBody(`调用失败: ${payload.error}`)
+          box.setBody(t('调用失败: {error}', { error: payload.error }))
         }
         if (payload.reason) {
           reasoning += payload.reason
@@ -1200,17 +1478,17 @@ async function send() {
           // thing being read (it can still be reopened).
           if (box.thinkEl && box.thinkEl.open && !full) box.thinkEl.open = false
           full += payload.delta
-          // Re-render markdown as it grows, but not on every single token.
+          // Render markdown as it grows, but not on every single token.
           const now = Date.now()
           if (now - lastRender > 120) {
             lastRender = now
-            // Only follow the tail when the reader is already there. Rebuilding the
-            // body resets every inner scroll position, and an unconditional jump to
-            // the bottom yanked anyone who had scrolled up in a long code answer
-            // back down on every frame ("the reply keeps jumping / I cannot read it").
+            // Only follow the tail when the reader is already there. Re-rendering
+            // resets every inner scroll position, and an unconditional jump to the
+            // bottom yanked anyone who had scrolled up in a long code answer back
+            // down on every frame ("the reply keeps jumping / I cannot read it").
             const pane = $('transcript')
             const wasAtTail = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 48
-            box.setBody(full)
+            renderStreaming(full)
             if (wasAtTail) pane.scrollTop = pane.scrollHeight
           }
         }
@@ -1308,15 +1586,21 @@ async function send() {
         )
       }
     } else {
-      appendMessage('err', 'AI 调用失败', `${data.error || '(无错误信息)'}${data.url ? `\nurl: ${data.url}` : ''}`)
+      appendMessage('err', t('AI 调用失败'), `${data.error || t('(无错误信息)')}${data.url ? `\nurl: ${data.url}` : ''}`)
     }
     $('btn-apply').disabled = !extractCodeBlock(state.lastReply)
     maybeAutoDiff(state.lastReply)
   } catch (error) {
-    appendMessage('err', 'AI 调用异常', error.message)
+    // Clear/project-switch invalidates this request; its late abort must not
+    // reinsert a "stopped" bubble into the freshly cleared panel.
+    if (state.chatAbort !== controller) return
+    if (error.name === 'AbortError') appendMessage('ai', t('已停止'), t('本轮生成已停止，未保存到对话历史。'))
+    else appendMessage('err', t('AI 调用异常'), error.message)
   } finally {
-    button.disabled = false
-    button.textContent = '发送'
+    if (state.chatAbort === controller) {
+      state.chatAbort = null
+      resetChatButtons()
+    }
   }
 }
 
@@ -1355,17 +1639,20 @@ async function applyReply() {
   if (!block) return
   const target = block.file || state.current?.path
   if (!target) {
-    appendMessage('err', '应用失败', '回复里没有 FILE: 行，且当前没有打开文件')
+    appendMessage('err', t('应用失败'), t('回复里没有 FILE: 行，且当前没有打开文件'))
     return
   }
-  if (!confirm(`用 AI 的代码块覆盖这个文件？\n\n${target}\n\n（覆盖前的旧内容会自动备份；备份文件夹可在"设置 → 文件"里指定）`)) return
+  if (!confirm(t('用 AI 的代码块覆盖这个文件？\n\n{target}\n\n（覆盖前的旧内容会自动备份；备份文件夹可在"设置 → 文件"里指定）', { target }))) return
   const data = await post('/api/file', { project: state.settings.project, path: target, text: block.code })
   if (data.error) {
-    appendMessage('err', '应用失败', data.error)
+    appendMessage('err', t('应用失败'), data.error)
     return
   }
-  appendMessage('ai', `已写入 ${baseName(data.path)}`, `${data.bytes} 字节 · ${encodingNote(data.bomFree)}${backupNote(data)}`)
-  await openFile(baseName(data.path))
+  appendMessage('ai', t('已保存 {name}', { name: baseName(data.path) }), `${t('{bytes} 字节', { bytes: data.bytes })} · ${encodingNote(data.bomFree)}${backupNote(data)}`)
+  // Reopen by the FULL path the server wrote, not by basename: /api/file also writes
+  // files opened from outside the project, and `openFile(basename)` resolved those
+  // against the project dir, so the just-written file failed to open.
+  await openFileByPath(data.path)
 }
 
 /* ---------- AI diff: 当前文件 ↔ 回复里的代码块（并排、增绿删红） ---------- */
@@ -1433,7 +1720,7 @@ function showDiff(original, modified, target) {
   state.diffTarget = target
   state.diffModified = modified
   const stats = lineDiffStats(original, modified)
-  $('diff-title').textContent = `${baseName(target)} · 当前 ↔ AI 建议`
+  $('diff-title').textContent = t('{name} · 当前 ↔ AI 建议', { name: baseName(target) })
   $('diff-stats').innerHTML =
     stats.added === null
       ? ''
@@ -1481,12 +1768,14 @@ async function applyDiff() {
   if (!target) return
   const data = await post('/api/file', { project: state.settings.project, path: target, text: state.diffModified })
   if (data.error) {
-    appendMessage('err', '应用失败', data.error)
+    appendMessage('err', t('应用失败'), data.error)
     return
   }
   closeDiff()
-  appendMessage('ai', `已写入 ${baseName(data.path)}`, `${data.bytes} 字节 · ${encodingNote(data.bomFree)}${backupNote(data)}`)
-  await openFile(baseName(data.path))
+  appendMessage('ai', t('已保存 {name}', { name: baseName(data.path) }), `${t('{bytes} 字节', { bytes: data.bytes })} · ${encodingNote(data.bomFree)}${backupNote(data)}`)
+  // Full path for the same reason as applyReply(): the diff target may be a file the
+  // user opened from outside the project, and a basename would be resolved inside it.
+  await openFileByPath(data.path)
 }
 
 /** Resolve a reply's `FILE:` value to an absolute path (project-relative or absolute). */
@@ -1509,7 +1798,7 @@ async function previewOrApply() {
   if (!block) return
   const target = resolveReplyPath(block.file || state.current?.path)
   if (!target) {
-    appendMessage('err', '应用失败', '回复里没有 FILE: 行，且当前没有打开文件')
+    appendMessage('err', t('应用失败'), t('回复里没有 FILE: 行，且当前没有打开文件'))
     return
   }
   const query = `/api/file?project=${encodeURIComponent(state.settings.project)}&path=${encodeURIComponent(target)}`
@@ -1519,7 +1808,7 @@ async function previewOrApply() {
     return
   }
   if (data.text === block.code) {
-    appendMessage('ai', '无需修改', 'AI 给的代码和这个文件一致')
+    appendMessage('ai', t('无需修改'), t('AI 给的代码和这个文件一致'))
     return
   }
   showDiff(data.text, block.code, data.path)
@@ -1556,8 +1845,8 @@ async function refreshSkillsAdmin() {
   const roots = data?.roots ?? []
   state.skillRoots = roots
   $('skills-roots').textContent = [
-    `完整: ${data?.complete ? '是' : '否（有读取错误，界面保留上一次目录）'}`,
-    ...roots.map((root) => `优先级 ${String(root.rank).padStart(3)} · ${SKILL_SOURCE_LABEL[root.source] ?? root.source} · ${root.dir}`),
+    t('完整: {value}', { value: data?.complete ? t('是') : t('否（有读取错误，界面保留上一次目录）') }),
+    ...roots.map((root) => `${t('优先级 {rank}', { rank: String(root.rank).padStart(3) })} · ${SKILL_SOURCE_LABEL()[root.source] ?? root.source} · ${root.dir}`),
     ...(data?.problems ?? []).map((line) => `⚠ ${line}`),
   ].join('\n')
 
@@ -1569,7 +1858,7 @@ async function refreshSkillsAdmin() {
   if (!installed.length) {
     const empty = document.createElement('div')
     empty.className = 'dim'
-    empty.textContent = '还没有单独安装的技能（内置技能随 IDE 提供，不可卸载）'
+    empty.textContent = t('还没有单独安装的技能（内置技能随 IDE 提供，不可卸载）')
     list.appendChild(empty)
     return
   }
@@ -1577,13 +1866,13 @@ async function refreshSkillsAdmin() {
     const row = document.createElement('div')
     row.className = 'row'
     const label = document.createElement('span')
-    label.textContent = `${skill.name}（${SKILL_SOURCE_LABEL[skill.source] ?? skill.source}${skill.bytes ? ` · ${skill.bytes} B` : ''}）`
+    label.textContent = `${skill.name}（${SKILL_SOURCE_LABEL()[skill.source] ?? skill.source}${skill.bytes ? ` · ${skill.bytes} B` : ''}）`
     row.appendChild(label)
     const spacer = document.createElement('span')
     spacer.className = 'spacer'
     row.appendChild(spacer)
     const button = document.createElement('button')
-    button.textContent = '卸载'
+    button.textContent = t('卸载')
     button.onclick = () => uninstallSkillByName(skill.name)
     row.appendChild(button)
     list.appendChild(row)
@@ -1594,7 +1883,7 @@ async function refreshSkillsAdmin() {
 async function installSkillFromForm() {
   const source = $('skills-source').value.trim()
   if (!source) {
-    $('settings-status').textContent = '请先选择技能来源（点"选择文件…"或"选择文件夹…"）'
+    $('settings-status').textContent = t('请先选择技能来源（点"选择文件…"或"选择文件夹…"）')
     return
   }
   const result = await post('/api/skills/install', {
@@ -1604,8 +1893,13 @@ async function installSkillFromForm() {
     project: state.settings.project,
   }).catch((error) => ({ ok: false, error: error.message }))
   $('settings-status').textContent = result.ok
-    ? `已安装 ${result.name}（${result.form === 'bundle' ? '目录包' : '单文件'}，${result.files} 个文件，${result.bytes} 字节）`
-    : `安装失败: ${result.error}`
+    ? t('已安装 {name}（{kind}，{files} 个文件，{bytes} 字节）', {
+        name: result.name,
+        kind: result.form === 'bundle' ? t('目录包') : t('单文件'),
+        files: result.files,
+        bytes: result.bytes,
+      })
+    : t('安装失败: {error}', { error: result.error })
   if (result.ok) $('skills-source').value = ''
   await loadSkills()
   await refreshSkillsAdmin()
@@ -1623,15 +1917,15 @@ async function pickSkillSource(kind) {
   const data =
     kind === 'dir'
       ? await post('/api/pick-folder', {
-          title: '选择技能文件夹（里面要有 SKILL.md）',
+          title: t('选择技能文件夹（里面要有 SKILL.md）'),
           defaultPath: startDir,
         }).catch((error) => ({ error: error.message }))
       : await post('/api/pick-file', {
-          title: '选择技能文件',
+          title: t('选择技能文件'),
           defaultPath: startDir,
           filters: [
-            { name: '技能文件', extensions: ['md', 'prompt', 'zip'] },
-            { name: '全部文件', extensions: ['*'] },
+            { name: t('技能文件'), extensions: ['md', 'prompt', 'zip'] },
+            { name: t('全部文件'), extensions: ['*'] },
           ],
         }).catch((error) => ({ error: error.message }))
   if (data.error) {
@@ -1640,7 +1934,7 @@ async function pickSkillSource(kind) {
   }
   if (!data.ok) return // the user cancelled
   $('skills-source').value = data.path
-  $('settings-status').textContent = `已选择 ${data.path}，点"安装"即可`
+  $('settings-status').textContent = t('已选择 {path}，点"安装"即可', { path: data.path })
 }
 
 /** Remove an installed skill from this IDE's own table. */
@@ -1649,7 +1943,7 @@ async function uninstallSkillByName(name) {
     ok: false,
     error: error.message,
   }))
-  $('settings-status').textContent = result.ok ? `已卸载 ${name}` : `卸载失败: ${result.error}`
+  $('settings-status').textContent = result.ok ? t('已卸载 {name}', { name }) : t('卸载失败: {error}', { error: result.error })
   await loadSkills()
   await refreshSkillsAdmin()
 }
@@ -1667,16 +1961,28 @@ async function refreshTokens() {
   const chat = data.chat ?? {}
   const inline = data.complete ?? {}
   const delta = chat.surfaceDeltaTokens ?? 0
-  chip.textContent = `用量: 对话 ${format(chat.surfaceTokens)} · 补全 ${format(inline.surfaceTokens)}`
+  chip.textContent = t('用量: 对话 {chat} · 补全 {inline}', { chat: format(chat.surfaceTokens), inline: format(inline.surfaceTokens) })
   chip.className = `chip ${chat.baseline?.kind === 'usage' ? '' : 'dim'}`
   chip.title = [
-    `这次对话要发出去的内容约 ${chat.surfaceTokens} 个词元（大致 2 个字符算 1 个），比上次的真实用量${delta > 0 ? `多 ${delta}` : delta < 0 ? `少 ${-delta}` : '一样多'}`,
+    t('这次对话要发出去的内容约 {tokens} 个词元（大致 2 个字符算 1 个），比上次的真实用量{delta}', {
+      tokens: chat.surfaceTokens,
+      delta: delta > 0 ? t('多 {delta}', { delta }) : delta < 0 ? t('少 {delta}', { delta: -delta }) : t('一样多'),
+    }),
     chat.baseline?.kind === 'usage'
-      ? `上游上次报的真实用量：发送 ${chat.baseline.promptTokens} + 生成 ${chat.baseline.completionTokens} 个词元`
-      : '还没拿到上游报的真实用量，所以这里是估算值',
-    `累计（按上游报告算）：${chat.totalTokens} 个词元`,
-    `代码补全：这次要发出约 ${inline.surfaceTokens} 个词元，累计 ${inline.totalTokens ?? 0}`,
-    `按 ${chat.route?.model || '-'} 的价格估算：¥${(chat.cost?.surface ?? 0).toFixed(4)}`,
+      ? t('上游上次报的真实用量：发送 {prompt} + 生成 {completion} 个词元', {
+          prompt: chat.baseline.promptTokens,
+          completion: chat.baseline.completionTokens,
+        })
+      : t('还没拿到上游报的真实用量，所以这里是估算值'),
+    t('累计（按上游报告算）：{tokens} 个词元', { tokens: chat.totalTokens }),
+    t('代码补全：这次要发出约 {tokens} 个词元，累计 {total}', {
+      tokens: inline.surfaceTokens,
+      total: inline.totalTokens ?? 0,
+    }),
+    t('按 {model} 的价格估算：¥{cost}', {
+      model: chat.route?.model || '-',
+      cost: (chat.cost?.surface ?? 0).toFixed(4),
+    }),
   ].join('\n')
 }
 
@@ -1687,30 +1993,49 @@ async function refreshDiagnostics(settings) {
   state.doctor = doctor
   $('about-doctor').textContent = doctor
     ? [
-        `编译器: ${doctor.uv4Path || '(未找到)'}`,
-        `来源: ${doctor.uv4Source || '-'}    版本: ${doctor.c51Version || '-'}`,
-        `头文件根: ${doctor.c51Root || '-'}`,
+        t('编译器: {path}', { path: doctor.uv4Path || t('(未找到)') }),
+        t('来源: {source}    版本: {version}', { source: doctor.uv4Source || '-', version: doctor.c51Version || '-' }),
+        t('头文件根: {path}', { path: doctor.c51Root || '-' }),
       ].join('\n')
-    : '(诊断接口不可用)'
+    : t('(诊断接口不可用)')
   const tokens = await api('/api/tokens').catch(() => null)
   const about = $('about-tokens')
   if (about) {
     about.textContent = tokens
       ? [
-          `对话：这次发出 ${tokens.chat.surfaceTokens} 个词元（分 ${tokens.chat.nodes?.length ?? 0} 段） · 真实用量来源：${tokens.chat.baseline?.kind === 'usage' ? '上游报告' : '本地估算'} · 比上次 ${tokens.chat.surfaceDeltaTokens > 0 ? '+' : ''}${tokens.chat.surfaceDeltaTokens} · 累计 ${tokens.chat.totalTokens}`,
-          `代码补全：这次发出 ${tokens.complete.surfaceTokens} 个词元 · 真实用量来源：${tokens.complete.baseline?.kind === 'usage' ? '上游报告' : '本地估算'} · 累计 ${tokens.complete.totalTokens}`,
-          `分段用量：对话 ${JSON.stringify(tokens.breakdown?.chat ?? {})} · 补全 ${JSON.stringify(tokens.breakdown?.complete ?? {})}`,
-          `按价格表估算：对话 ¥${(tokens.chat.cost?.surface ?? 0).toFixed(4)} · 补全 ¥${(tokens.complete.cost?.surface ?? 0).toFixed(4)}（${tokens.chat.route?.model || '-'}，输入 ${tokens.chat.route?.input ?? 0} / 输出 ${tokens.chat.route?.output ?? 0} 元每百万词元）`,
+          t('对话：这次发出 {tokens} 个词元（分 {nodes} 段） · 真实用量来源：{source} · 比上次 {delta} · 累计 {total}', {
+            tokens: tokens.chat.surfaceTokens,
+            nodes: tokens.chat.nodes?.length ?? 0,
+            source: tokens.chat.baseline?.kind === 'usage' ? t('上游报告') : t('本地估算'),
+            delta: `${tokens.chat.surfaceDeltaTokens > 0 ? '+' : ''}${tokens.chat.surfaceDeltaTokens}`,
+            total: tokens.chat.totalTokens,
+          }),
+          t('代码补全：这次发出 {tokens} 个词元 · 真实用量来源：{source} · 累计 {total}', {
+            tokens: tokens.complete.surfaceTokens,
+            source: tokens.complete.baseline?.kind === 'usage' ? t('上游报告') : t('本地估算'),
+            total: tokens.complete.totalTokens,
+          }),
+          t('分段用量：对话 {chat} · 补全 {inline}', {
+            chat: JSON.stringify(tokens.breakdown?.chat ?? {}),
+            inline: JSON.stringify(tokens.breakdown?.complete ?? {}),
+          }),
+          t('按价格表估算：对话 ¥{chat} · 补全 ¥{inline}（{model}，输入 {input} / 输出 {output} 元每百万词元）', {
+            chat: (tokens.chat.cost?.surface ?? 0).toFixed(4),
+            inline: (tokens.complete.cost?.surface ?? 0).toFixed(4),
+            model: tokens.chat.route?.model || '-',
+            input: tokens.chat.route?.input ?? 0,
+            output: tokens.chat.route?.output ?? 0,
+          }),
         ].join('\n')
-      : '(token 计量不可用)'
+      : t('(token 计量不可用)')
   }
 }
 
 /** Reveal a path in Explorer; when the host refuses, at least show the path. */
 async function revealPath(path, label) {
   if (!path) return
-  const result = await post('/api/reveal', { path }).catch(() => ({ error: '调用失败' }))
-  $('settings-status').textContent = result?.error ? `${label}: ${path}` : `已在资源管理器中定位${label}`
+  const result = await post('/api/reveal', { path }).catch(() => ({ error: t('调用失败') }))
+  $('settings-status').textContent = result?.error ? `${label}: ${path}` : t('已在资源管理器中定位{label}', { label })
 }
 
 /**
@@ -1722,7 +2047,7 @@ async function fetchModels({ silent = false } = {}) {
   const hint = $('model-hint')
   const list = $('ai-model-select')
   if (!hint || !list) return
-  if (!silent) hint.textContent = '获取中…'
+  if (!silent) hint.textContent = t('获取中…')
   // An explicit click must be a LIVE probe (a stale cache must never look like a
   // fresh answer); the silent pre-fill on opening the dialog may use the cache.
   const result = await post('/api/models', { ai: formSettingsPatch().ai, refresh: !silent }).catch((error) => ({
@@ -1730,7 +2055,7 @@ async function fetchModels({ silent = false } = {}) {
     error: error.message,
   }))
   if (!result.ok) {
-    hint.textContent = silent ? '' : `没拿到模型列表: ${result.error}`
+    hint.textContent = silent ? '' : t('没拿到模型列表: {error}', { error: result.error })
     hint.title = (result.tried ?? []).join('\n')
     return
   }
@@ -1739,21 +2064,21 @@ async function fetchModels({ silent = false } = {}) {
   for (const entry of result.detailed ?? []) {
     const option = document.createElement('option')
     option.value = entry.id
-    option.textContent = entry.ownedBy ? `${entry.id}（提供方: ${entry.ownedBy}）` : entry.id
+    option.textContent = entry.ownedBy ? t('{id}（提供方: {owner}）', { id: entry.id, owner: entry.ownedBy }) : entry.id
     list.appendChild(option)
   }
   const custom = document.createElement('option')
   custom.value = ''
-  custom.textContent = '（手动填写下面的模型名）'
+  custom.textContent = t('（手动填写下面的模型名）')
   list.appendChild(custom)
   // Preselect what is configured, when the endpoint still offers it.
   list.value = (result.models ?? []).includes(current) ? current : ''
-  hint.textContent = `${result.models.length} 个可用模型${result.cached ? '（刚查过，用的缓存）' : ''}`
+  hint.textContent = t('{count} 个可用模型{cached}', { count: result.models.length, cached: result.cached ? t('（刚查过，用的缓存）') : '' })
   hint.title = [result.url, ...(result.detailed ?? []).map((entry) => entry.id)].join('\n')
   // The key in the box only lives in this form until "保存全部设置" is pressed —
   // chat would then run without it, which is worth saying out loud.
   if (!silent && $('ai-key').value.trim()) {
-    $('settings-status').textContent = '模型列表已更新。注意：密钥还没保存，聊天之前记得点"保存全部设置"。'
+    $('settings-status').textContent = t('模型列表已更新。注意：密钥还没保存，聊天之前记得点"保存全部设置"。')
   }
 }
 
@@ -1792,10 +2117,10 @@ function loadModelEntry(entry) {
   const key = $('ai-key')
   key.value = entry.apiKey ?? ''
   key.placeholder = entry.apiKey
-    ? '刚输入、还没保存（点"保存全部设置"生效）'
+    ? t('刚输入、还没保存（点"保存全部设置"生效）')
     : entry.apiKeySet
-      ? `已保存 ${entry.apiKeyHint}（留空表示不修改）`
-      : '粘贴 API Key（本地端点可留空）'
+      ? t('已保存 {hint}（留空表示不修改）', { hint: entry.apiKeyHint })
+      : t('粘贴 API Key（本地端点可留空）')
 }
 
 /** Rebuild the "已添加模型" dropdown. */
@@ -1805,15 +2130,15 @@ function renderModelList() {
   for (const entry of state.modelConfigs) {
     const option = document.createElement('option')
     option.value = entry.id
-    option.textContent = entry.label || entry.model || entry.baseURL || '（未命名模型）'
+    option.textContent = entry.label || entry.model || entry.baseURL || t('（未命名模型）')
     option.title = [
-      entry.mode === 'dsh' ? '本机 DSH headless' : entry.baseURL,
+      entry.mode === 'dsh' ? t('本机 DSH headless') : entry.baseURL,
       entry.model,
-      entry.contextWindow ? `上下文 ${entry.contextWindow}` : '',
-      entry.maxOutputTokens ? `输出上限 ${entry.maxOutputTokens}` : '',
-      entry.reasoningEffort && entry.reasoningEffort !== 'off' ? `推理 ${entry.reasoningEffort}` : '',
-      entry.thinking ? 'thinking' : '',
-      entry.supportsImages ? '图片' : '',
+      entry.contextWindow ? t('上下文 {value}', { value: entry.contextWindow }) : '',
+      entry.maxOutputTokens ? t('输出上限 {value}', { value: entry.maxOutputTokens }) : '',
+      entry.reasoningEffort && entry.reasoningEffort !== 'off' ? t('推理 {value}', { value: entry.reasoningEffort }) : '',
+      entry.thinking ? t('thinking') : '',
+      entry.supportsImages ? t('图片') : '',
     ]
       .filter(Boolean)
       .join(' · ')
@@ -1846,13 +2171,15 @@ async function openSettings() {
   $('ai-inline-model').value = inline.model ?? ''
   $('ai-inline-baseurl').value = inline.baseURL ?? ''
   $('ai-inline-multiline').value = inline.multiline ?? 'auto'
+  $('ai-inline-api-style').value = inline.apiStyle ?? 'auto'
+  $('ai-inline-disable-thinking').checked = inline.disableThinking !== false
   $('ai-inline-prompt-tokens').value = inline.maxPromptTokens ?? 2048
   $('ai-inline-partial').value = inline.partialMs ?? 350
   const inlineKey = $('ai-inline-key')
   inlineKey.value = ''
   inlineKey.placeholder = settings.ai.inlineApiKeySet
-    ? `已保存 ${settings.ai.inlineApiKeyHint}（留空表示不修改）`
-    : '留空 = 用聊天的 Key'
+    ? t('已保存 {hint}（留空表示不修改）', { hint: settings.ai.inlineApiKeyHint })
+    : t('留空 = 用聊天的 Key')
 
   // --- 编辑器 ---
   const editor = settings.editor ?? {}
@@ -1918,6 +2245,8 @@ function formSettingsPatch() {
       model: $('ai-inline-model').value.trim(),
       baseURL: $('ai-inline-baseurl').value.trim(),
       multiline: $('ai-inline-multiline').value,
+      apiStyle: $('ai-inline-api-style').value,
+      disableThinking: $('ai-inline-disable-thinking').checked,
       maxPromptTokens: Number($('ai-inline-prompt-tokens').value) || 2048,
       partialMs: Number($('ai-inline-partial').value) || 350,
     },
@@ -1927,6 +2256,7 @@ function formSettingsPatch() {
   const key = $('ai-key').value.trim()
   if (key) ai.apiKey = key
   return {
+    ui: { language: globalThis.FixpointI18n?.language ?? state.settings.ui?.language ?? 'zh' },
     ai,
     // The whole list, not just the active entry: the dialog edits several models
     // and one save should persist them all.
@@ -1999,22 +2329,26 @@ async function saveSettings() {
   await refreshSkillsAdmin()
   await refreshPresetsAdmin()
   startSync()
-  $('settings-status').textContent = '已保存到 settings.json'
+  $('settings-status').textContent = t('已保存到 settings.json')
 }
 
 async function testAi() {
-  $('settings-status').textContent = '测试中…'
+  $('settings-status').textContent = t('测试中…')
   const data = await post('/api/ai/test', { ai: formSettingsPatch().ai })
   if (data.ok) {
-    $('settings-status').textContent = `连接成功 ✔ ${data.url} · 拿到 ${data.models.length} 个模型${data.usedKey ? '' : '（这个端点不需要密钥）'}`
+    $('settings-status').textContent = t('连接成功 ✔ {url} · 拿到 {count} 个模型{key}', {
+      url: data.url,
+      count: data.models.length,
+      key: data.usedKey ? '' : t('（这个端点不需要密钥）'),
+    })
     return
   }
   // A failed live probe can coexist with a cached list — say both, so the dialog
   // never shows "连接失败" next to a filled-in dropdown without explanation.
   const stale = (data.cachedModels ?? []).length
-    ? `\n（下拉里的 ${data.cachedModels.length} 个模型是 ${formatTime(data.cachedAt)} 缓存的，不是刚拿到的）`
+    ? `\n${t('（下拉里的 {count} 个模型是 {time} 缓存的，不是刚拿到的）', { count: data.cachedModels.length, time: formatTime(data.cachedAt) })}`
     : ''
-  $('settings-status').textContent = `连接失败 ✘ ${data.error}${stale}`
+  $('settings-status').textContent = t('连接失败 ✘ {error}{stale}', { error: data.error, stale })
   $('settings-status').title = (data.tried ?? []).join('\n')
 }
 
@@ -2025,7 +2359,7 @@ async function clearAiKey() {
   renderModelList()
   loadModelEntry(state.modelConfigs.find((entry) => entry.id === state.activeModelId) ?? state.modelConfigs[0])
   renderAiChip(saved.ai)
-  $('settings-status').textContent = '已清除所有模型的密钥（含补全角色）'
+  $('settings-status').textContent = t('已清除所有模型的密钥（含补全角色）')
 }
 
 /* ---------- C51 symbol intelligence: completion / hover / signature / F12 ---------- */
@@ -2069,13 +2403,13 @@ function symbolCompletionKind(monaco, symbol) {
 
 /** Markdown for the hover card. */
 function symbolMarkdown(symbol) {
-  const lines = [`**${symbol.name}** · ${symbol.kind}${symbol.from === 'linker' ? '（来自链接映射）' : ''}`]
-  if (symbol.type) lines.push(`类型: \`${symbol.type}\``)
-  if (symbol.params?.length) lines.push(`参数: \`(${symbol.params.join(', ')})\``)
-  if (symbol.address) lines.push(`地址: \`${symbol.space ? `${symbol.space}:` : ''}${symbol.address}\``)
-  if (symbol.members?.length) lines.push(`成员: ${symbol.members.map((member) => `${member.type} ${member.name}`).join('; ')}`)
+  const lines = [`**${symbol.name}** · ${symbol.kind}${symbol.from === 'linker' ? t('（来自链接映射）') : ''}`]
+  if (symbol.type) lines.push(t('类型: {type}', { type: `\`${symbol.type}\`` }))
+  if (symbol.params?.length) lines.push(t('参数: {params}', { params: `\`(${symbol.params.join(', ')})\`` }))
+  if (symbol.address) lines.push(t('地址: {address}', { address: `\`${symbol.space ? `${symbol.space}:` : ''}${symbol.address}\`` }))
+  if (symbol.members?.length) lines.push(t('成员: {members}', { members: symbol.members.map((member) => `${member.type} ${member.name}`).join('; ') }))
   if (symbol.detail && !symbol.address) lines.push(symbol.detail)
-  if (symbol.source?.file) lines.push(`定义: ${symbol.source.file}:${symbol.source.line}`)
+  if (symbol.source?.file) lines.push(t('定义: {file}:{line}', { file: symbol.source.file, line: symbol.source.line }))
   return { value: lines.join('\n\n') }
 }
 
@@ -2084,19 +2418,26 @@ function renderSymbolChip() {
   const chip = $('symbol-chip')
   const index = state.symbols
   if (!index || index.error) {
-    chip.textContent = '符号: 不可用'
+    chip.textContent = t('符号: 不可用')
     chip.className = 'chip bad'
     chip.title = index?.error ?? ''
     return
   }
   const stats = index.stats ?? {}
   const bits = (stats.sfr ?? 0) + (stats.sfr16 ?? 0) + (stats.sbit ?? 0)
-  chip.textContent = `符号: ${bits} 个寄存器/位 · ${stats.function ?? 0} 个函数 · ${index.headers?.length ?? 0} 个头文件`
+  chip.textContent = t('符号: {bits} 个寄存器/位 · {functions} 个函数 · {headers} 个头文件', {
+    bits,
+    functions: stats.function ?? 0,
+    headers: index.headers?.length ?? 0,
+  })
   chip.className = `chip ${index.linkerMap?.stale ? 'bad' : ''}`
   chip.title = [
-    `索引头文件: ${(index.headers ?? []).join(', ') || '(无)'}`,
-    `链接映射: ${index.linkerMap?.count ?? 0} 个符号${index.linkerMap?.stale ? '（⚠ 可能过期：源码比映射新，先编译一次）' : ''}`,
-    `工程源码: ${(index.sources?.sources ?? []).join(', ') || '(无)'}`,
+    t('索引头文件: {files}', { files: (index.headers ?? []).join(', ') || t('(无)') }),
+    t('链接映射: {count} 个符号{stale}', {
+      count: index.linkerMap?.count ?? 0,
+      stale: index.linkerMap?.stale ? t('（⚠ 可能过期：源码比映射新，先编译一次）') : '',
+    }),
+    t('工程源码: {files}', { files: (index.sources?.sources ?? []).join(', ') || t('(无)') }),
   ].join('\n')
 }
 
@@ -2208,14 +2549,14 @@ function registerC51Intelligence(monaco) {
   // cannot open arbitrary files, and the host enforces the project-directory rule.
   state.editor.addAction({
     id: 'c51.gotoDefinition',
-    label: '跳转到定义',
+    label: t('跳转到定义'),
     keybindings: [monaco.KeyCode.F12],
     run: async () => {
       const position = state.editor.getPosition()
       const word = state.editor.getModel().getWordAtPosition(position)
       const symbol = word ? findSymbol(word.word) : undefined
       if (!symbol?.source?.file) {
-        appendMessage('ai', '跳转', `未找到 ${word?.word ?? '(空白)'} 的定义`)
+        appendMessage('ai', t('跳转'), t('未找到 {word} 的定义', { word: word?.word ?? t('(空白)') }))
         return
       }
       const file = symbol.source.file
@@ -2224,7 +2565,7 @@ function registerC51Intelligence(monaco) {
         return file.toLowerCase() === prefix || file.toLowerCase().startsWith(`${prefix}\\`)
       })
       if (!allowed) {
-        appendMessage('ai', '跳转到定义', `${symbol.name} 定义在可读范围之外：\n${file}:${symbol.source.line}`)
+        appendMessage('ai', t('跳转到定义'), t('{name} 定义在可读范围之外：\n{file}:{line}', { name: symbol.name, file, line: symbol.source.line }))
         return
       }
       const opened = await openFileByPath(file)
@@ -2246,31 +2587,39 @@ function renderInlineChip() {
   const config = state.ai?.inline
   if (!chip) return
   if (!config) {
-    chip.textContent = '补全: —'
+    chip.textContent = t('补全: —')
     chip.className = 'chip dim'
     return
   }
   if (!config.enabled) {
-    chip.textContent = '补全: 已关闭'
+    chip.textContent = t('补全: 已关闭')
     chip.className = 'chip dim'
-    chip.title = '在 ⚙ AI 设置里可打开行内补全'
+    chip.title = t('在 ⚙ AI 设置里可打开行内补全')
     return
   }
-  const parts = [inlineStats.ms ? `${inlineStats.ms} ms` : '待触发']
-  if (inlineStats.cached) parts.push('缓存')
-  if (inlineStats.shown) parts.push(`出字 ${inlineStats.shown} 次`)
-  if (inlineStats.notes?.length) parts.push(`后处理 ${inlineStats.notes.length}`)
-  if (inlineStats.errors) parts.push(`失败 ${inlineStats.errors}`)
-  chip.textContent = `补全: ${parts.join(' · ')}`
+  const parts = [inlineStats.ms ? `${inlineStats.ms} ms` : t('待触发')]
+  if (inlineStats.cached) parts.push(t('缓存'))
+  if (inlineStats.deduped) parts.push(t('合并'))
+  if (inlineStats.plan) parts.push(inlineStats.plan === 'chat' ? t('对话兜底') : 'FIM')
+  if (inlineStats.shown) parts.push(t('出字 {count} 次', { count: inlineStats.shown }))
+  if (inlineStats.notes?.length) parts.push(t('后处理 {count}', { count: inlineStats.notes.length }))
+  if (inlineStats.errors) parts.push(t('失败 {count}', { count: inlineStats.errors }))
+  chip.textContent = t('补全: {parts}', { parts: parts.join(' · ') })
   chip.className = `chip ${inlineStats.errors ? 'bad' : ''}`
   chip.title = [
-    `行内补全（Ghost text）：${config.url || '(默认 {baseURL}/completions)'}`,
-    `模型: ${config.model || '(跟随聊天模型)'}  端点: ${config.baseURL || '(跟随聊天 BaseURL)'}`,
-    `一次最多生成 ${config.maxTokens} 个词元 · 参考上文最多 ${config.maxPromptTokens} 个词元 · 停 ${config.debounceMs} 毫秒才请求 · ${multilineNote(config.multiline)}`,
-    `停止符=${JSON.stringify(config.stop)}`,
-    inlineStats.notes?.length ? `最近一次后处理: ${inlineStats.notes.join('；')}` : '',
+    t('行内补全（Ghost text）：{url}', { url: config.url || t('(自动选择端点)') }),
+    t('协议: {style}  最近一次: {plan}', { style: config.apiStyle || 'auto', plan: inlineStats.plan || t('(未触发)') }),
+    t('模型: {model}  端点: {url}', { model: config.model || t('(跟随聊天模型)'), url: config.baseURL || t('(跟随聊天 BaseURL)') }),
+    t('一次最多生成 {max} 个词元 · 参考上文最多 {context} 个词元 · 停 {debounce} 毫秒才请求 · {multiline}', {
+      max: config.maxTokens,
+      context: config.maxPromptTokens,
+      debounce: config.debounceMs,
+      multiline: multilineNote(config.multiline),
+    }),
+    t('停止符={stop}', { stop: JSON.stringify(config.stop) }),
+    inlineStats.notes?.length ? t('最近一次后处理: {notes}', { notes: inlineStats.notes.join('；') }) : '',
     inlineStats.context,
-    'Tab 接受；输入时自动请求，上一条请求会被取消',
+    t('Tab 接受；输入时自动请求，上一条请求会被取消'),
   ]
     .filter(Boolean)
     .join('\n')
@@ -2350,9 +2699,11 @@ function registerInlineCompletion(monaco) {
         }
         inlineStats.ms = data.ms ?? 0
         inlineStats.cached = Boolean(data.cached)
+        inlineStats.deduped = Boolean(data.deduped)
+        inlineStats.plan = data.plan?.kind || inlineStats.plan || ''
         inlineStats.notes = data.notes ?? []
         inlineStats.model = data.model ?? ''
-        inlineStats.context = data.truncated ? '上文太长，已自动截断' : ''
+        inlineStats.context = data.truncated ? t('上文太长，已自动截断') : ''
         inlineStats.shown += 1
         renderInlineChip()
         const text = String(data.text).replace(/\s+$/, '')
@@ -2452,7 +2803,7 @@ function startMonaco() {
     })
 
     state.editor = monaco.editor.create($('editor'), {
-      value: '// 选择左侧文件开始编辑',
+      value: t('// 选择左侧文件开始编辑'),
       language: 'c51',
       theme: 'vs-dark',
       automaticLayout: true,
@@ -2759,7 +3110,7 @@ function syncComposerHeight() {
 function setSyncChip(text, kind = 'dim', title = '') {
   const chip = $('sync-chip')
   if (!chip) return
-  chip.textContent = `同步: ${text}`
+  chip.textContent = t('同步: {text}', { text })
   chip.className = `chip ${kind}`
   chip.title = title
 }
@@ -2785,7 +3136,7 @@ async function pollSync() {
     const query = `/api/sync?project=${encodeURIComponent(project)}${current ? `&path=${encodeURIComponent(current)}` : ''}`
     const data = await api(query).catch(() => null)
     if (!data?.ok) {
-      setSyncChip('检查失败', 'dim', '拿不到文件改动时间，工程可能被移动了')
+      setSyncChip(t('检查失败'), 'dim', t('拿不到文件改动时间，工程可能被移动了'))
       return
     }
     // 1) the file open in the editor
@@ -2804,9 +3155,9 @@ async function pollSync() {
     if (changed) await loadProject(project, { keepFile: true })
     if (!syncState.conflict && Date.now() > syncState.noticeUntil) {
       setSyncChip(
-        `已是最新 ${formatTime(new Date().toISOString())}`,
+        t('已是最新 {time}', { time: formatTime(new Date().toISOString()) }),
         'dim',
-        `每 ${data.intervalMs ?? 2000} 毫秒检查一次工程里的文件变化`,
+        t('每 {ms} 毫秒检查一次工程里的文件变化', { ms: data.intervalMs ?? 2000 }),
       )
     }
   } finally {
@@ -2818,14 +3169,14 @@ async function pollSync() {
 async function handleExternalChange(path) {
   if (!state.dirty) {
     await openFileByPath(path)
-    setSyncNotice('已自动读入外部改动', '', `${formatTime(new Date().toISOString())} 重新读取了 ${path}`)
+    setSyncNotice(t('已自动读入外部改动'), '', t('{time} 重新读取了 {path}', { time: formatTime(new Date().toISOString()), path }))
     return
   }
   syncState.conflict = true
   setSyncChip(
-    '有冲突：文件被外部改过',
+    t('有冲突：文件被外部改过'),
     'bad',
-    `${path}\n你在本窗口也有还没保存的修改，所以我没有覆盖它。\n点这里 = 放弃你的修改，重新读磁盘上的那一版。`,
+    t('{path}\n你在本窗口也有还没保存的修改，所以我没有覆盖它。\n点这里 = 放弃你的修改，重新读磁盘上的那一版。', { path }),
   )
 }
 
@@ -2833,7 +3184,7 @@ async function handleExternalChange(path) {
 function startSync() {
   clearInterval(syncState.timer)
   if (state.settings?.sync?.enabled === false) {
-    setSyncChip('已关闭', 'dim', '可以在"设置 → 文件"里打开')
+    setSyncChip(t('已关闭'), 'dim', t('可以在"设置 → 文件"里打开'))
     return
   }
   const interval = Math.max(500, Number(state.settings?.sync?.intervalMs ?? 2000))
@@ -2847,7 +3198,7 @@ function startSync() {
  * IMPORTANT: `window.prompt()` is NOT supported in Electron (it logs an error and
  * returns null), so every "type a name" flow must use this instead.
  */
-function askText({ title, label = '名称', value = '', hint = '' }) {
+function askText({ title, label = t('名称'), value = '', hint = '' }) {
   return new Promise((resolve) => {
     $('prompt-title').textContent = title
     $('prompt-label').textContent = label
@@ -2890,20 +3241,22 @@ async function loadPresets() {
   select.textContent = ''
   const none = document.createElement('option')
   none.value = ''
-  none.textContent = state.presets.length ? '（选一条预设提示词，填进下面的输入框）' : '（没有预设：见"设置 → 预设提示词"）'
+  none.textContent = state.presets.length
+    ? t('（选一条预设提示词，填进下面的输入框）')
+    : t('（没有预设：见"设置 → 预设提示词"）')
   select.appendChild(none)
   for (const preset of state.presets) {
     const option = document.createElement('option')
     option.value = preset.name
     option.textContent = preset.name
-    option.title = [preset.description, `来自: ${preset.path}`].filter(Boolean).join('\n')
+    option.title = [preset.description, t('来自: {path}', { path: preset.path })].filter(Boolean).join('\n')
     select.appendChild(option)
   }
   select.value = state.presets.some((preset) => preset.name === previous) ? previous : ''
   $('preset-hint').textContent = state.presets.length
-    ? `${state.presets.length} 条${state.presetsUsedBundled ? '（内置兜底）' : ''}`
+    ? t('{count} 条{bundled}', { count: state.presets.length, bundled: state.presetsUsedBundled ? t('（内置兜底）') : '' })
     : ''
-  $('preset-hint').title = state.presetsUsedBundled ? state.presetsBundledReason : '来自你自己的预设文件'
+  $('preset-hint').title = state.presetsUsedBundled ? state.presetsBundledReason : t('来自你自己的预设文件')
 }
 
 /** Put the chosen preset text into the chat box (the user can still edit it). */
@@ -2912,7 +3265,7 @@ function applyPreset() {
   if (!preset) return
   $('prompt').value = preset.text
   $('prompt').focus()
-  $('preset-hint').textContent = preset.from === 'bundled' ? '内置兜底（你还没配置预设）' : `来自 ${preset.from}`
+  $('preset-hint').textContent = preset.from === 'bundled' ? t('内置兜底（你还没配置预设）') : t('来自 {source}', { source: preset.from })
 }
 
 /** Load one preset layer into the JSON editor. */
@@ -2922,13 +3275,13 @@ async function loadPresetsSource() {
     `/api/prompts/source?which=${encodeURIComponent(which)}&project=${encodeURIComponent(state.settings.project ?? '')}`,
   ).catch((error) => ({ error: error.message }))
   if (data.error) {
-    $('settings-status').textContent = `载入失败: ${data.error}`
+    $('settings-status').textContent = t('载入失败: {error}', { error: data.error })
     return
   }
   $('presets-json').value = data.text
   $('settings-status').textContent = data.exists
-    ? `已载入 ${which} 层: ${data.path}`
-    : `这一层还没有文件（${data.path}）——点"生成可编辑副本"或直接在下面写内容后保存`
+    ? t('已载入 {which} 层: {path}', { which, path: data.path })
+    : t('这一层还没有文件（{path}）——点"生成可编辑副本"或直接在下面写内容后保存', { path: data.path })
 }
 
 /** Save the JSON editor back into the chosen layer (the server validates it). */
@@ -2939,7 +3292,9 @@ async function savePresetsSource() {
     text: $('presets-json').value,
     project: state.settings.project,
   }).catch((error) => ({ error: error.message }))
-  $('settings-status').textContent = data.error ? `保存失败: ${data.error}` : `已保存 ${data.count} 条预设到 ${which} 层: ${data.path}`
+  $('settings-status').textContent = data.error
+    ? t('保存失败: {error}', { error: data.error })
+    : t('已保存 {count} 条预设到 {which} 层: {path}', { count: data.count, which, path: data.path })
   if (!data.error) {
     await loadPresets()
     await refreshPresetsAdmin()
@@ -2954,11 +3309,11 @@ async function refreshPresetsAdmin() {
   const files = data?.files ?? []
   host.textContent = [
     data?.usedBundled
-      ? `正在用**内置**预设：${data.bundledReason ?? ''}`
-      : `正在用你自己的预设（${data?.prompts?.length ?? 0} 条），内置的不参与`,
+      ? t('正在用**内置**预设：{reason}', { reason: data.bundledReason ?? '' })
+      : t('正在用你自己的预设（{count} 条），内置的不参与', { count: data?.prompts?.length ?? 0 }),
     ...files.map(
       (file) =>
-        `${file.used ? '▶' : file.exists ? '✔' : '·'} ${String(file.from).padEnd(8)} ${String(file.count ?? 0).padStart(2)} 条  ${file.path}`,
+        `${file.used ? '▶' : file.exists ? '✔' : '·'} ${String(file.from).padEnd(8)} ${String(file.count ?? 0).padStart(2)} ${t('条')}  ${file.path}`,
     ),
     ...(data?.problems ?? []).map((line) => `⚠ ${line}`),
   ].join('\n')
@@ -2971,36 +3326,48 @@ function renderFileChip() {
   const chip = $('file-chip')
   if (!chip) return
   const current = state.current
-  chip.textContent = current ? `文件: ${current.name}${state.dirty ? ' ● 未保存' : ''}` : '文件: 未打开'
+  chip.textContent = current
+    ? `${t('文件: {name}', { name: current.name })}${state.dirty ? t(' ● 未保存') : ''}`
+    : t('文件: 未打开')
   chip.className = `chip ${state.dirty ? 'bad' : current ? '' : 'dim'}`
-  chip.title = current ? `${current.path}\n（● = 还没保存）` : '用左侧的"打开"按钮选一个文件'
+  chip.title = current ? `${current.path}\n${t('（● = 还没保存）')}` : t('用左侧的"打开"按钮选一个文件')
+  const tab = $('file-tab')
+  const empty = $('empty-state')
+  if (tab) {
+    tab.classList.toggle('hidden', !current)
+    $('file-tab-name').textContent = current?.name ?? ''
+    $('file-tab-path').textContent = current?.path ?? ''
+    $('file-tab-dirty').classList.toggle('hidden', !state.dirty)
+    tab.title = current?.path ?? ''
+  }
+  if (empty) empty.classList.toggle('hidden', Boolean(current))
 }
 
 /** Create a source file in the project; optionally declare it in the .uvproj. */
 async function newFile() {
   const name = await askText({
-    title: '新建文件',
-    label: '文件名',
+    title: t('新建文件'),
+    label: t('文件名'),
     value: 'led.c',
-    hint: '只能是不带路径的名字，例如 led.c / led.h / test.a51（会按扩展名填一个起始骨架）',
+    hint: t('只能是不带路径的名字，例如 led.c / led.h / test.a51（会按扩展名填一个起始骨架）'),
   })
   if (!name) return
   const data = await post('/api/file/new', { project: state.settings.project, name }).catch((error) => ({ error: error.message }))
   if (data.error) {
-    appendMessage('err', '新建文件', data.error)
+    appendMessage('err', t('新建文件'), data.error)
     return
   }
   let extra = ''
   // µVision only builds the files its project declares, so offer to declare it.
-  if (confirm(`已创建：\n${data.path}\n\n要把它加进工程吗？\n（不加进去就不会参与编译）`)) {
+  if (confirm(t('已创建：\n{path}\n\n要把它加进工程吗？\n（不加进去就不会参与编译）', { path: data.path }))) {
     const added = await post('/api/project/add-file', { project: state.settings.project, name }).catch((error) => ({
       error: error.message,
     }))
     extra = added.error
-      ? `\n加入工程失败: ${added.error}`
-      : `\n已加入工程${added.backup ? `（工程文件已备份: ${added.backup}）` : '（未备份：备份开关是关的）'}`
+      ? `\n${t('加入工程失败: {error}', { error: added.error })}`
+      : `\n${t('已加入工程')}${added.backup ? t('（工程文件已备份: {path}）', { path: added.backup }) : t('（未备份：备份开关是关的）')}`
   }
-  appendMessage('ai', `新建文件 ${name}`, `${data.bytes} 字节${data.fromTemplate ? '（已填入起始骨架）' : ''}${extra}`)
+  appendMessage('ai', t('新建文件 {name}', { name }), `${t('{bytes} 字节', { bytes: data.bytes })}${data.fromTemplate ? t('（已填入起始骨架）') : ''}${extra}`)
   await loadProject(state.settings.project, { keepFile: true })
   await openFileByPath(data.path)
 }
@@ -3009,19 +3376,19 @@ async function newFile() {
 async function openPickedFile() {
   const data = await post('/api/pick-file', {}).catch((error) => ({ error: error.message }))
   if (data.error) {
-    appendMessage('err', '打开文件', data.error)
+    appendMessage('err', t('打开文件'), data.error)
     return
   }
   if (data.canceled) return
   await openFileByPath(data.path)
-  appendMessage('ai', `已打开 ${baseName(data.path)}`, `${data.path}\n${data.bytes} 字节`)
+  appendMessage('ai', t('已打开 {name}', { name: baseName(data.path) }), `${data.path}\n${t('{bytes} 字节', { bytes: data.bytes })}`)
 }
 
 /** Browse for an existing project and switch to it. */
 async function openProject() {
   const data = await post('/api/pick-project', {}).catch((error) => ({ error: error.message }))
   if (data.error) {
-    appendMessage('err', '打开工程', data.error)
+    appendMessage('err', t('打开工程'), data.error)
     return
   }
   if (data.canceled) return
@@ -3030,7 +3397,7 @@ async function openProject() {
   await refreshProjectSelect()
   await loadProject(data.project)
   startSync()
-  appendMessage('ai', '已打开工程', data.project)
+  appendMessage('ai', t('已打开工程'), data.project)
 }
 
 /** Rebuild the project dropdown from settings (after opening or creating one). */
@@ -3045,7 +3412,7 @@ async function refreshProjectSelect() {
     // blank box — the old build seeded a path from the author's own machine here.
     const option = document.createElement('option')
     option.value = ''
-    option.textContent = '（还没有打开工程）'
+    option.textContent = t('（还没有打开工程）')
     select.appendChild(option)
     return
   }
@@ -3062,10 +3429,10 @@ async function refreshProjectSelect() {
 async function saveAs() {
   if (!state.editor) return
   const name = await askText({
-    title: '另存为',
-    label: '文件名',
+    title: t('另存为'),
+    label: t('文件名'),
     value: state.current?.name ?? 'main.c',
-    hint: '存到当前工程目录里；如果这个名字还没在工程里，我可以接着帮你加进去',
+    hint: t('存到当前工程目录里；如果这个名字还没在工程里，我可以接着帮你加进去'),
   })
   if (!name) return
   const data = await post('/api/file', {
@@ -3074,10 +3441,10 @@ async function saveAs() {
     text: state.editor.getValue(),
   }).catch((error) => ({ error: error.message }))
   if (data.error) {
-    appendMessage('err', '另存为失败', data.error)
+    appendMessage('err', t('另存为失败'), data.error)
     return
   }
-  appendMessage('ai', `已另存为 ${name}`, `${data.bytes} 字节 · ${encodingNote(data.bomFree)}${backupNote(data)}`)
+  appendMessage('ai', t('已另存为 {name}', { name }), `${t('{bytes} 字节', { bytes: data.bytes })} · ${encodingNote(data.bomFree)}${backupNote(data)}`)
   await loadProject(state.settings.project, { keepFile: true })
   await openFileByPath(data.path)
 }
@@ -3085,7 +3452,7 @@ async function saveAs() {
 /** Close the file in the editor (the buffer stays on disk). */
 function closeFile() {
   if (!state.current) return
-  if (state.dirty && !confirm(`${state.current.name} 还有没保存的修改，确定要关掉吗？`)) return
+  if (state.dirty && !confirm(t('{name} 还有没保存的修改，确定要关掉吗？', { name: state.current.name }))) return
   state.current = null
   state.dirty = false
   if (state.editor) state.editor.setValue('')
@@ -3103,14 +3470,14 @@ const DEVICE_MENU_MAX = 60
 async function ensureDeviceLibrary() {
   if (deviceLibrary) return deviceLibrary
   const info = $('np-device-info')
-  if (info) info.textContent = '正在读取 Keil 器件库…'
+  if (info) info.textContent = t('正在读取 Keil 器件库…')
   const data = await api('/api/devices').catch((error) => ({ error: error.message }))
   if (data.error) {
-    if (info) info.textContent = `器件库读取失败：${data.error}（仍可手填型号）`
+    if (info) info.textContent = t('器件库读取失败：{error}（仍可手填型号）', { error: data.error })
     return null
   }
   deviceLibrary = data
-  if (info) info.textContent = `已从本机 Keil 读到 ${data.total} 个 C51 器件（${data.vendors.length} 个厂商）`
+  if (info) info.textContent = t('已从本机 Keil 读到 {total} 个 C51 器件（{vendors} 个厂商）', { total: data.total, vendors: data.vendors.length })
   return deviceLibrary
 }
 
@@ -3164,7 +3531,7 @@ function renderDeviceMenu() {
   if (!devices.length) {
     const empty = document.createElement('div')
     empty.className = 'item'
-    empty.textContent = '没有匹配的器件（可手填型号，内存配置会沿用 AT89C51）'
+    empty.textContent = t('没有匹配的器件（可手填型号，内存配置会沿用 AT89C51）')
     menu.append(empty)
   }
   for (const device of devices) {
@@ -3175,7 +3542,7 @@ function renderDeviceMenu() {
     name.textContent = device.name
     const meta = document.createElement('span')
     meta.className = 'vendor'
-    meta.textContent = `${device.vendor}${device.hasMemory ? '' : ' · 无内存配置'}`
+    meta.textContent = `${device.vendor}${device.hasMemory ? '' : t(' · 无内存配置')}`
     item.append(name, meta)
     // mousedown, not click: the input's blur would hide the menu first.
     item.onmousedown = (event) => {
@@ -3190,8 +3557,8 @@ function renderDeviceMenu() {
     const more = document.createElement('div')
     more.className = 'item more'
     more.textContent = query.trim()
-      ? `共 ${total} 个匹配，这里显示前 ${devices.length} 个 —— 继续输入可缩小范围`
-      : `共 ${total} 个器件，这里显示前 ${devices.length} 个 —— 输入型号可筛选`
+      ? t('共 {total} 个匹配，这里显示前 {shown} 个 —— 继续输入可缩小范围', { total, shown: devices.length })
+      : t('共 {total} 个器件，这里显示前 {shown} 个 —— 输入型号可筛选', { total, shown: devices.length })
     menu.prepend(more)
   }
   menu.classList.remove('hidden')
@@ -3204,22 +3571,22 @@ async function selectDevice(name) {
   input.value = name
   $('np-device-menu').classList.add('hidden')
   const info = $('np-device-info')
-  if (info) info.textContent = `正在读取 ${name} 的参数…`
+  if (info) info.textContent = t('正在读取 {name} 的参数…', { name })
   const data = await api(`/api/device?name=${encodeURIComponent(name)}`).catch((error) => ({ error: error.message }))
   if (data.error) {
     npDevice = null
-    if (info) info.textContent = `读取失败：${data.error}`
+    if (info) info.textContent = t('读取失败：{error}', { error: data.error })
     return
   }
   npDevice = data.device
   const project = data.project || {}
   const memory = project.iramSize
     ? `ROM ${project.iromSize || '0x0'} / RAM ${project.iramSize}`
-    : '库中没有内存配置（将沿用默认值）'
+    : t('库中没有内存配置（将沿用默认值）')
   const description = String(data.device.description ?? '').replace(/\s+/g, ' ').slice(0, 120)
   if (info) {
     info.textContent = [
-      `${data.device.vendor} · ${memory} · 头文件 ${project.registerFile || '(无)'}`,
+      `${data.device.vendor} · ${memory} · ${t('头文件 {file}', { file: project.registerFile || t('(无)') })}`,
       description,
     ]
       .filter(Boolean)
@@ -3246,10 +3613,10 @@ async function createNewProject() {
   const dir = $('np-dir').value.trim()
   const name = $('np-name').value.trim()
   if (!dir || !name) {
-    $('np-status').textContent = '文件夹和工程名都要填'
+    $('np-status').textContent = t('文件夹和工程名都要填')
     return
   }
-  $('np-status').textContent = '创建中…'
+  $('np-status').textContent = t('创建中…')
   const typed = $('np-device').value.trim() || 'AT89C51'
   // Only trust the picked device when the input still shows it; typing after a
   // pick must not silently keep the previous chip's memory map.
@@ -3267,7 +3634,7 @@ async function createNewProject() {
     : { device: typed }
   const data = await post('/api/project/new', { dir, name, device }).catch((error) => ({ error: error.message }))
   if (data.error) {
-    $('np-status').textContent = `失败: ${data.error}`
+    $('np-status').textContent = t('失败: {error}', { error: data.error })
     return
   }
   await post('/api/settings', { project: data.project, recent: [...new Set([data.project, ...(state.settings.recent ?? [])])] })
@@ -3277,18 +3644,18 @@ async function createNewProject() {
   startSync()
   appendMessage(
     'ai',
-    '新建工程完成',
+    t('新建工程完成'),
     [
       data.project,
-      `器件: ${data.device.device}（${data.device.vendor}）`,
+      t('器件: {device}（{vendor}）', { device: data.device.device, vendor: data.device.vendor }),
       data.memorySource === 'library' || data.memorySource === 'request'
-        ? `内存: ROM ${data.device.iromSize} / RAM ${data.device.iramSize}（取自器件库）`
+        ? t('内存: ROM {rom} / RAM {ram}（取自器件库）', { rom: data.device.iromSize, ram: data.device.iramSize })
         : '',
       data.libraryNote ? `⚠ ${data.libraryNote}` : '',
-      `生成: ${data.library.join(', ')}`,
-      data.startup ? `STARTUP.A51 取自: ${data.startupSource}` : '（本机没找到 STARTUP.A51，未加入工程）',
+      t('生成: {files}', { files: data.library.join(', ') }),
+      data.startup ? t('STARTUP.A51 取自: {source}', { source: data.startupSource }) : t('（本机没找到 STARTUP.A51，未加入工程）'),
       '',
-      '现在可以直接点"编译"。',
+      t('现在可以直接点"编译"。'),
     ]
       .filter(Boolean)
       .join('\n'),
@@ -3307,7 +3674,7 @@ async function refreshWorkspaceSelect() {
   select.textContent = ''
   const none = document.createElement('option')
   none.value = ''
-  none.textContent = '（单工程模式）'
+  none.textContent = t('（单工程模式）')
   select.appendChild(none)
   for (const workspace of options) {
     const option = document.createElement('option')
@@ -3336,22 +3703,22 @@ async function loadWorkspace() {
     row.className = `row${member.isCurrent ? ' current' : ''}`
     row.title = [
       member.absPath,
-      `器件: ${member.device || '?'}`,
-      member.selectedForBatchBuild ? '已参与 µVision 的批量编译' : '未参与 µVision 的批量编译（可用下面的按钮一键打开）',
+      t('器件: {device}', { device: member.device || '?' }),
+      member.selectedForBatchBuild ? t('已参与 µVision 的批量编译') : t('未参与 µVision 的批量编译（可用下面的按钮一键打开）'),
     ].join('\n')
     const label = document.createElement('span')
     label.className = 'name'
-    label.textContent = `${member.active ? '▶' : '·'} ${member.name}${member.exists ? '' : '（文件不存在）'}`
+    label.textContent = `${member.active ? '▶' : '·'} ${member.name}${member.exists ? '' : t('文件不存在')}`
     row.appendChild(label)
     if (!member.exists) {
       const warn = document.createElement('span')
       warn.className = 'bad'
-      warn.textContent = '缺失'
+      warn.textContent = t('缺失')
       row.appendChild(warn)
     }
     const remove = document.createElement('button')
     remove.className = 'tiny'
-    remove.textContent = '移出'
+    remove.textContent = t('移出')
     remove.onclick = async (event) => {
       event.stopPropagation()
       await workspaceRemove(member.absPath)
@@ -3371,24 +3738,24 @@ async function loadWorkspace() {
   actions.className = 'row'
   const add = document.createElement('button')
   add.className = 'tiny'
-  add.textContent = '+ 当前工程'
-  add.title = '把当前打开的工程加进这个工作区'
+  add.textContent = t('+ 当前工程')
+  add.title = t('把当前打开的工程加进这个工作区')
   add.onclick = async () => {
     const added = await post('/api/workspace/add', {
       file: state.settings.workspace,
       project: state.settings.project,
     }).catch((error) => ({ error: error.message }))
-    appendMessage(added.error ? 'err' : 'ai', '加入工作区', added.error ?? `已加入${added.backup ? `（工作区文件已备份）` : ''}`)
+    appendMessage(added.error ? 'err' : 'ai', t('加入工作区'), added.error ?? t('已加入{backup}', { backup: added.backup ? t('（工作区文件已备份）') : '' }))
     await loadWorkspace()
   }
   actions.appendChild(add)
   const allow = document.createElement('button')
   allow.className = 'tiny'
-  allow.textContent = '🔧 参与批量编译'
-  allow.title = '把每个工程里的 SelectedForBatchBuild 改成 1，这样 µVision 自己的 Batch Build 也会编译它们（改前备份 .uvproj）'
+  allow.textContent = t('🔧 参与批量编译')
+  allow.title = t('把每个工程里的 SelectedForBatchBuild 改成 1，这样 µVision 自己的 Batch Build 也会编译它们（改前备份 .uvproj）')
   allow.onclick = async () => {
     const done = await post('/api/workspace/allow-batch', { file: state.settings.workspace }).catch((error) => ({ error: error.message }))
-    appendMessage(done.error ? 'err' : 'ai', '批量编译开关', done.error ?? `已修改 ${done.count} 个工程（改过的都在 .backups 里）`)
+    appendMessage(done.error ? 'err' : 'ai', t('批量编译开关'), done.error ?? t('已修改 {count} 个工程（改过的都在 .backups 里）', { count: done.count }))
     await loadWorkspace()
   }
   actions.appendChild(allow)
@@ -3399,7 +3766,7 @@ async function loadWorkspace() {
 async function openWorkspace() {
   const data = await post('/api/pick-workspace', {}).catch((error) => ({ error: error.message }))
   if (data.error) {
-    appendMessage('err', '打开工作区', data.error)
+    appendMessage('err', t('打开工作区'), data.error)
     return
   }
   if (data.canceled) return
@@ -3407,25 +3774,25 @@ async function openWorkspace() {
   state.settings.recentWorkspaces = data.recentWorkspaces ?? state.settings.recentWorkspaces
   await refreshWorkspaceSelect()
   await loadWorkspace()
-  appendMessage('ai', '已打开工作区', data.workspace)
+  appendMessage('ai', t('已打开工作区'), data.workspace)
 }
 
 /** Create a workspace in a chosen folder, with the current project as member #1. */
 async function newWorkspace() {
   const dir = await post('/api/pick-folder', {
-    title: '选择工作区文件夹',
+    title: t('选择工作区文件夹'),
     defaultPath: state.info?.projectDir ?? '',
   }).catch((error) => ({ error: error.message }))
   if (dir.error) {
-    appendMessage('err', '新建工作区', dir.error)
+    appendMessage('err', t('新建工作区'), dir.error)
     return
   }
   if (!dir.path) return
   const name = await askText({
-    title: '新建工作区',
-    label: '工作区名',
+    title: t('新建工作区'),
+    label: t('工作区名'),
     value: 'workspace',
-    hint: '会生成 <名字>.uvmpw（µVision 的多工程工作区），并把当前工程作为第一个成员',
+    hint: t('会生成 <名字>.uvmpw（µVision 的多工程工作区），并把当前工程作为第一个成员'),
   })
   if (!name) return
   const data = await post('/api/workspace/new', {
@@ -3434,36 +3801,53 @@ async function newWorkspace() {
     projects: state.settings.project ? [state.settings.project] : [],
   }).catch((error) => ({ error: error.message }))
   if (data.error) {
-    appendMessage('err', '新建工作区失败', data.error)
+    appendMessage('err', t('新建工作区失败'), data.error)
     return
   }
   state.settings.workspace = data.workspace
   await refreshWorkspaceSelect()
   await loadWorkspace()
-  appendMessage('ai', '新建工作区', `${data.workspace}\n成员: ${data.projects} 个`)
+  appendMessage('ai', t('新建工作区'), t('{workspace}\n成员: {count} 个', { workspace: data.workspace, count: data.projects }))
 }
 
 /** Build every member that is checked for batch build, in order. */
 async function buildWorkspace() {
   if (!state.settings.workspace) {
-    appendMessage('err', '全部编译', '还没有打开工作区')
+    appendMessage('err', t('全部编译'), t('还没有打开工作区'))
     return
   }
-  appendMessage('ai', '全部编译', '按顺序编译工作区里的工程…')
-  const data = await post('/api/workspace/build', { file: state.settings.workspace }).catch((error) => ({ error: error.message }))
-  if (data.error) {
-    appendMessage('err', '全部编译失败', data.error)
-    return
+  appendMessage('ai', t('全部编译'), t('按顺序编译工作区里的工程…'))
+  const button = $('btn-build-workspace')
+  button.disabled = true
+  startBuildProgress(button, t('全部编译'))
+  try {
+    const data = await post('/api/workspace/build', { file: state.settings.workspace }).catch((error) => ({ error: error.message }))
+    if (data.error) {
+      appendMessage('err', t('全部编译失败'), data.error)
+      return
+    }
+    const lines = data.results.map((result) =>
+      result.skipped
+        ? t('跳过 {name}: {reason}', { name: result.name, reason: result.reason })
+        : t('{mark} {name}: {status}，错误 {errors}，警告 {warnings}{hex}', {
+            mark: result.status === 'ok' ? '✔' : '✘',
+            name: result.name,
+            status: result.status,
+            errors: result.errors ?? 0,
+            warnings: result.warnings ?? 0,
+            hex: result.hex?.exists ? t('，hex {bytes} 字节', { bytes: result.hex.bytes }) : '',
+          }),
+    )
+    const ok = data.results.filter((result) => !result.skipped && result.status === 'ok').length
+    appendMessage(data.failed ? 'err' : 'ai', t('全部编译完成（成功 {ok} / 失败 {failed}）', { ok, failed: data.failed }), lines.join('\n'))
+    await loadProject(state.settings.project, { keepFile: true })
+    renderChips()
+  } finally {
+    stopBuildProgress()
+    button.disabled = false
+    button.textContent = t('全部编译')
+    button.title = ''
   }
-  const lines = data.results.map((result) =>
-    result.skipped
-      ? `跳过 ${result.name}: ${result.reason}`
-      : `${result.status === 'ok' ? '✔' : '✘'} ${result.name}: ${result.status}，错误 ${result.errors ?? 0}，警告 ${result.warnings ?? 0}${result.hex?.exists ? `，hex ${result.hex.bytes} 字节` : ''}`,
-  )
-  const ok = data.results.filter((result) => !result.skipped && result.status === 'ok').length
-  appendMessage(data.failed ? 'err' : 'ai', `全部编译完成（成功 ${ok} / 失败 ${data.failed}）`, lines.join('\n'))
-  await loadProject(state.settings.project, { keepFile: true })
-  renderChips()
 }
 
 /** Drop one project from the workspace. */
@@ -3471,7 +3855,7 @@ async function workspaceRemove(project) {
   const data = await post('/api/workspace/remove', { file: state.settings.workspace, project }).catch((error) => ({
     error: error.message,
   }))
-  appendMessage(data.error ? 'err' : 'ai', '移出工作区', data.error ?? `已移出${data.backup ? '（工作区文件已备份）' : ''}`)
+  appendMessage(data.error ? 'err' : 'ai', t('移出工作区'), data.error ?? t('已移出{backup}', { backup: data.backup ? t('（工作区文件已备份）') : '' }))
   await loadWorkspace()
 }
 
@@ -3480,16 +3864,19 @@ async function workspaceRemove(project) {
 async function boot() {
   // Apply the stored pane widths BEFORE Monaco measures its container.
   initPanes()
-  await startMonaco()
   const settings = await api('/api/settings')
   state.settings = settings
   state.ai = settings.ai
   state.chatModels = settings.models ?? []
   state.chatModelId = settings.activeModelId ?? ''
+  await setUiLanguage(settings.ui?.language ?? 'zh', { persist: false })
+  await startMonaco()
   applyEditorSettings()
   renderAiChip(settings.ai)
   renderChatModelChip()
   renderInlineChip()
+  renderFileChip()
+  renderProblems()
   const select = $('project')
   await refreshProjectSelect()
   await refreshWorkspaceSelect()
@@ -3501,9 +3888,23 @@ async function boot() {
     startSync()
   }
 
+  $('ui-language').onchange = () => setUiLanguage($('ui-language').value)
   $('btn-build').onclick = () => build('build')
   $('btn-rebuild').onclick = () => build('rebuild')
   $('btn-send').onclick = send
+  $('btn-stop-chat').onclick = stopChat
+  $('btn-clear-chat').onclick = clearChat
+  $('btn-copy-chat').onclick = async () => {
+    try {
+      await copyText(state.lastReply)
+      $('btn-copy-chat').textContent = t('已复制')
+    } catch {
+      $('btn-copy-chat').textContent = t('复制失败')
+    }
+    setTimeout(() => { $('btn-copy-chat').textContent = t('复制回复') }, 1200)
+  }
+  $('btn-empty-new').onclick = openNewProject
+  $('btn-empty-open').onclick = openProject
   // Inline images: picker, paste into the box, or drag onto the whole AI panel.
   $('btn-attach-image').onclick = () => $('chat-image-input').click()
   $('chat-image-input').onchange = () => {
@@ -3555,7 +3956,9 @@ async function boot() {
   $('btn-prompts-save').onclick = savePresetsSource
   $('btn-prompts-ensure').onclick = async () => {
     const data = await post('/api/prompts/ensure', {}).catch((error) => ({ error: error.message }))
-    $('settings-status').textContent = data.error ? `失败: ${data.error}` : `${data.created ? '已生成' : '已存在'}: ${data.path}`
+    $('settings-status').textContent = data.error
+      ? t('失败: {error}', { error: data.error })
+      : t('{state}: {path}', { state: data.created ? t('已生成') : t('已存在'), path: data.path })
     await loadPresetsSource()
     await refreshPresetsAdmin()
     await loadPresets()
@@ -3563,7 +3966,7 @@ async function boot() {
   $('btn-prompts-reload').onclick = async () => {
     await refreshPresetsAdmin()
     await loadPresets()
-    $('settings-status').textContent = '已重新读取预设'
+    $('settings-status').textContent = t('已重新读取预设')
   }
   $('btn-prompts-reveal').onclick = async () => {
     const which = $('presets-which').value
@@ -3590,14 +3993,14 @@ async function boot() {
       error: error.message,
     }))
     if (data.error) {
-      appendMessage('err', '打开文件夹', data.error)
+      appendMessage('err', t('打开文件夹'), data.error)
       return
     }
     appendMessage(
       'ai',
-      '打开文件夹',
-      `${data.kind === 'directory' ? '已打开文件夹' : '已在文件夹里选中'}: ${data.revealed}` +
-        (state.hex?.exists ? '' : '\n（hex 还没生成，所以先打开它所在的文件夹）'),
+      t('打开文件夹'),
+      `${data.kind === 'directory' ? t('已打开文件夹') : t('已在文件夹里选中')}: ${data.revealed}` +
+        (state.hex?.exists ? '' : `\n${t('（hex 还没生成，所以先打开它所在的文件夹）')}`),
     )
   }
   $('btn-settings').onclick = openSettings
@@ -3658,7 +4061,7 @@ async function boot() {
   }
   $('btn-np-pick-dir').onclick = async () => {
     const result = await post('/api/pick-folder', {
-      title: '选择工程文件夹',
+      title: t('选择工程文件夹'),
       defaultPath: $('np-dir').value.trim() || state.info?.projectDir || '',
     }).catch((error) => ({ ok: false, error: error.message }))
     if (result.ok) $('np-dir').value = result.path
@@ -3672,6 +4075,13 @@ async function boot() {
   $('btn-flash-ports').onclick = () => refreshFlashStatus({ resetLog: false })
   $('btn-flash-start').onclick = startFlash
   $('btn-flash-cancel').onclick = cancelFlash
+  if ($('btn-flash-open-gui')) {
+    $('btn-flash-open-gui').onclick = async () => {
+      const res = await post('/api/universal-flash/open-gui').catch((err) => ({ ok: false, error: err.message }))
+      if (res?.ok) flashLog(`已启动独立烧录器: ${res.target}`)
+      else flashLog(`启动独立烧录器失败: ${res?.error || '未知错误'}`)
+    }
+  }
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && !$('flash-modal').classList.contains('hidden')) closeFlash()
   })
@@ -3701,7 +4111,7 @@ async function boot() {
     state.modelConfigs.push(entry)
     loadModelEntry(entry)
     renderModelList()
-    $('settings-status').textContent = '已添加一个模型：填好名称、Base URL、模型名和 Key 后点"保存全部设置"'
+    $('settings-status').textContent = t('已添加一个模型：填好名称、Base URL、模型名和 Key 后点"保存全部设置"')
   }
   $('btn-model-delete').onclick = () => {
     if (state.modelConfigs.length <= 1) return
@@ -3710,7 +4120,7 @@ async function boot() {
     const [removed] = state.modelConfigs.splice(index, 1)
     loadModelEntry(state.modelConfigs[Math.max(0, index - 1)])
     renderModelList()
-    $('settings-status').textContent = `已删除 ${removed.label || removed.model || '这个模型'}（点"保存全部设置"生效）`
+    $('settings-status').textContent = t('已删除 {name}（点"保存全部设置"生效）', { name: removed.label || removed.model || t('这个模型') })
   }
   $('btn-fetch-models').onclick = () => fetchModels()
   // The dropdown only helps pick a name; the text field stays the source of truth.
@@ -3720,23 +4130,23 @@ async function boot() {
   }
   $('btn-pick-backup-dir').onclick = async () => {
     const result = await post('/api/pick-folder', {
-      title: '选择备份文件夹',
+      title: t('选择备份文件夹'),
       defaultPath: $('backup-dir').value.trim() || state.info?.projectDir || '',
     }).catch((error) => ({ ok: false, error: error.message }))
     if (result.ok) {
       $('backup-dir').value = result.path
-      $('settings-status').textContent = `备份文件夹已选好：${result.path}（记得点"保存全部设置"）`
+      $('settings-status').textContent = t('备份文件夹已选好：{path}（记得点"保存全部设置"）', { path: result.path })
     } else {
       $('settings-status').textContent = result.error
     }
   }
   $('btn-open-backup-dir').onclick = () => {
     const fallback = `${(state.info?.projectDir ?? '').replace(/[\\/]+$/, '')}\\.backups`
-    revealPath($('backup-dir').value.trim() || fallback, '备份文件夹')
+    revealPath($('backup-dir').value.trim() || fallback, t('备份文件夹'))
   }
   $('sync-chip').onclick = () => {
     if (!syncState.conflict || !state.current) return
-    if (!confirm(`放弃你在这个窗口里的修改，重新读磁盘上的版本？\n\n${state.current.path}`)) return
+    if (!confirm(t('放弃你在这个窗口里的修改，重新读磁盘上的版本？\n\n{path}', { path: state.current.path }))) return
     syncState.conflict = false
     openFileByPath(state.current.path)
   }
@@ -3750,26 +4160,26 @@ async function boot() {
   $('btn-open-skills-dir').onclick = () => {
     const roots = state.skillRoots ?? []
     const root = roots.find((item) => item.source === 'project-ide') ?? roots.find((item) => item.rank <= 400) ?? roots[0]
-    revealPath(root?.dir, '技能目录')
+    revealPath(root?.dir, t('技能目录'))
   }
-  $('btn-open-settings-file').onclick = () => revealPath($('about-settings-file').value, '设置文件')
+  $('btn-open-settings-file').onclick = () => revealPath($('about-settings-file').value, t('设置文件'))
   $('btn-copy-doctor').onclick = async () => {
     const text = [$('about-doctor').textContent, $('about-settings-file').value].join('\n')
     await navigator.clipboard?.writeText(text).catch(() => {})
-    $('settings-status').textContent = '诊断信息已复制'
+    $('settings-status').textContent = t('诊断信息已复制')
   }
 
   api('/api/doctor')
     .then((doctor) => {
       const chip = $('toolchain-chip')
       chip.textContent = doctor.uv4Path
-        ? `编译器: ${doctor.c51Version}（${toolchainSourceNote(doctor.uv4Source)}）`
-        : '编译器: 没找到（看"设置 → 诊断"）'
+        ? t('编译器: {version}（{source}）', { version: doctor.c51Version, source: toolchainSourceNote(doctor.uv4Source) })
+        : t('编译器: 没找到（看"设置 → 诊断"）')
       chip.className = `chip ${doctor.uv4Path ? '' : 'bad'}`
       chip.title = doctor.uv4Path || doctor.tried.join('\n')
     })
     .catch(() => {
-      $('toolchain-chip').textContent = '编译器: 检查失败'
+      $('toolchain-chip').textContent = t('编译器: 检查失败')
     })
 
   if (settings.project) {
@@ -3779,13 +4189,13 @@ async function boot() {
     // in the author's own path, so every other machine opened a missing file.
     appendMessage(
       'ai',
-      '欢迎使用 Fixpoint',
+      t('欢迎使用 Fixpoint'),
       [
-        '还没有打开工程。点右上角：',
-        '· 「新建工程…」：选一个空文件夹，自动生成 .uvproj + main.c + STARTUP.A51',
-        '· 「打开工程…」：打开已有的 .uvproj（Keil 新建的也可以）',
+        t('还没有打开工程。点右上角：'),
+        t('· 「新建工程…」：选一个空文件夹，自动生成 .uvproj + main.c + STARTUP.A51'),
+        t('· 「打开工程…」：打开已有的 .uvproj（Keil 新建的也可以）'),
         '',
-        '编译器用的是你本机装的 Keil C51；没装的话，编辑器、补全和 AI 仍然能用。',
+        t('编译器用的是你本机装的 Keil C51；没装的话，编辑器、补全和 AI 仍然能用。'),
       ].join('\n'),
     )
   }
@@ -3794,4 +4204,4 @@ async function boot() {
   startSync()
 }
 
-boot().catch((error) => appendMessage('err', '启动失败', error.message))
+boot().catch((error) => appendMessage('err', t('启动失败'), error.message))

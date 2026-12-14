@@ -88,5 +88,13 @@ cache.put('c', '3')
 check('容量上限生效', cache.size <= 3, true)
 check('缓存统计含 reuse 计数', cache.stats.reuses >= 2, true)
 
+const scoped = new CompletionLruCache({ capacity: 5, keyLength: 200 })
+scoped.put('void f(void) {\n  x', ' + 1;\n}', 'suffix-a')
+check('相同后缀上下文仍可精确复用', scoped.get('void f(void) {\n  x', { context: 'suffix-a' }).text, ' + 1;\n}')
+check('不同后缀不复用精确答案', scoped.get('void f(void) {\n  x', { context: 'suffix-b' }), undefined)
+scoped.put('void f(void) {\n  t', 'ick++;', 'suffix-a')
+check('不同后缀不复用前缀扩展答案', scoped.get('void f(void) {\n  ti', { context: 'suffix-b' }), undefined)
+check('相同后缀仍可前缀扩展', scoped.get('void f(void) {\n  ti', { context: 'suffix-a' }).text, 'ck++;')
+
 console.log(failed ? `\n${failed} 项失败` : '\n全部通过')
 process.exit(failed ? 1 : 0)

@@ -79,7 +79,23 @@ export async function resolveC51IncludeDir(run) {
 export function parseC51Text(text, { file, from }) {
   const symbols = []
   const structs = {}
-  const lineOf = (index) => text.slice(0, index).split('\n').length
+  // Precompute line starts once. The old `text.slice(0, index).split('\n')`
+  // copied the entire prefix for every symbol, making large generated headers
+  // quadratic just to attach a line number.
+  const lineStarts = [0]
+  for (let index = 0; index < text.length; index += 1) {
+    if (text.charCodeAt(index) === 10) lineStarts.push(index + 1)
+  }
+  const lineOf = (index) => {
+    let low = 0
+    let high = lineStarts.length
+    while (low + 1 < high) {
+      const middle = (low + high) >> 1
+      if (lineStarts[middle] <= index) low = middle
+      else high = middle
+    }
+    return low + 1
+  }
   const add = (record) => symbols.push({ ...record, source: { file, line: lineOf(record.index) }, from })
 
   for (const match of text.matchAll(SFR_RE)) {
@@ -204,10 +220,14 @@ export async function buildSymbolIndex(project, options = {}) {
   const searchDirs = [...new Set([...includeDirs, info.projectDir])]
 
   const problems = []
-  const readText = (file) => readFile(file, 'utf8').catch((error) => {
-    problems.push(`${basename(file)}: ${error.message}`)
-    return ''
-  })
+  const dependencyFiles = new Set()
+  const readText = (file) => {
+    dependencyFiles.add(file)
+    return readFile(file, 'utf8').catch((error) => {
+      problems.push(`${basename(file)}: ${error.message}`)
+      return ''
+    })
+  }
 
   // 0) The project's own files, and what they include.
   const sourceFiles = []
@@ -240,12 +260,16 @@ export async function buildSymbolIndex(project, options = {}) {
   const headerFiles = []
   for (const name of includeNames) {
     const file = available.get(name)
+    // Track unresolved includes too: creating a previously missing header must
+    // invalidate the host's cached index on the next request.
+    dependencyFiles.add(file ?? join(searchDirs[0], name))
     if (file) headerFiles.push(file)
   }
   for (const file of [...headerFiles]) {
     const text = await readText(file)
     for (const match of text.matchAll(INCLUDE_RE)) {
       const nested = available.get(basename(match[1]).toLowerCase())
+      dependencyFiles.add(nested ?? join(searchDirs[0], basename(match[1])))
       if (nested && !headerFiles.includes(nested)) headerFiles.push(nested)
     }
   }
@@ -342,5 +366,8 @@ export async function buildSymbolIndex(project, options = {}) {
     symbols,
     stats,
     problems,
+    // Internal cache dependencies used by the HTTP host. Kept separate from
+    // `headers` so adding one nested include cannot silently go stale.
+    dependencyFiles: [...dependencyFiles].sort(),
   }
 }

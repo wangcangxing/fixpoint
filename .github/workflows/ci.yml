@@ -1,0 +1,22 @@
+name: checks
+
+# 最小门禁：零依赖，不需要 pnpm install，不需要 Electron/Monaco/Keil。
+# 真实编译验证（uv4.exe 编译 .uvproj）只能在装有 Keil 的机器上做，不在 CI 范围。
+on:
+  push:
+  pull_request:
+
+jobs:
+  checks:
+    # 项目只支持 Windows（server.mjs / keil-*.mjs 里有 Windows 路径与 .exe 逻辑）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # 语法层 + 单元层 + 静态约定层；失败即退出码 1
+      - name: Run layered checks
+        run: node tools/run-checks.mjs

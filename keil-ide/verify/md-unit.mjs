@@ -114,7 +114,7 @@ const rendererSource = source.slice(start, end)
 // "splitFileMarker is not defined" — the test, not the renderer, was broken.
 const splitFileMarkerSource = pickFunction('splitFileMarker')
 // eslint-disable-next-line no-new-func
-const factory = new Function(`${splitFileMarkerSource}\n${rendererSource}; return { renderMarkdown, renderInline, splitFileMarker }`)
+const factory = new Function(`const t = (text) => text;\n${splitFileMarkerSource}\n${rendererSource}; return { renderMarkdown, renderInline, splitFileMarker }`)
 const { renderMarkdown, splitFileMarker } = factory()
 
 let failed = 0

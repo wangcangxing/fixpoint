@@ -21,7 +21,7 @@
  * @module keil-core
  */
 import { spawn } from 'node:child_process'
-import { readFile, stat } from 'node:fs/promises'
+import { readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -147,10 +147,27 @@ export function parseBuildLog(log) {
   return { errors, warnings, translated }
 }
 
-/** Read a `REG_SZ` value from the Windows registry, or undefined when absent. */
+/**
+ * Read a `REG_SZ` value from the Windows registry, or undefined when absent.
+ *
+ * The probe is BEST-EFFORT and must never reject: it is only one of several
+ * candidate sources (`KEIL_UV4_PATH` and the common install roots are checked
+ * besides), so one failed query has to read as "no such value" rather than "the
+ * whole toolchain lookup failed". `reg.exe` is not always runnable — group policy
+ * or security software can block it, and `run` then rejects with `spawn EPERM`.
+ * Letting that reject escape used to short-circuit `resolveUv4` BEFORE the
+ * fallback paths were tried (a machine with Keil installed in a standard place
+ * could not compile at all) and turned `GET /api/doctor` into a bare 500.
+ */
 export async function readRegSz(run, key, valueName, signal) {
   const reg = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'reg.exe')
-  const { stdout } = await run([reg, 'query', key, '/v', valueName], { graceMs: 2000, signal })
+  let stdout
+  try {
+    ;({ stdout } = await run([reg, 'query', key, '/v', valueName], { graceMs: 2000, signal }))
+  } catch {
+    // Blocked/unavailable reg.exe, or an aborted run: same answer as "no value".
+    return undefined
+  }
   const match = String(stdout ?? '').match(/REG_SZ\s+(.+?)\s*$/m)
   return match ? match[1].trim() : undefined
 }
@@ -199,6 +216,20 @@ export async function inspectToolchain(run, configured, signal) {
 }
 
 /**
+ * Best-effort removal of the `UV4 -o` log file. Deliberately never throws: on
+ * Windows UV4 can still hold the handle for a moment after it exits (`EBUSY` is
+ * normal), and one stray temp file is always cheaper than losing the build
+ * result the caller already holds. `force` covers the "UV4 wrote nothing" case.
+ */
+async function discardBuildLog(logPath) {
+  try {
+    await rm(logPath, { force: true })
+  } catch {
+    // Swallowed on purpose — see the comment above.
+  }
+}
+
+/**
  * Build, rebuild, or clean one project and return structured diagnostics.
  * @param {Function} run - the injected process runner.
  * @param {{ project: string, mode?: 'build'|'rebuild'|'clean', target?: string, uv4Path?: string, signal?: AbortSignal }} options
@@ -229,7 +260,16 @@ export async function buildProject(run, options) {
   if (target) argv.push('-t', target)
 
   const started = Date.now()
-  const { exitCode, stdout, stderr } = await run(argv, { cwd: dirname(project), graceMs: 10000, signal })
+  let outcome
+  try {
+    outcome = await run(argv, { cwd: dirname(project), graceMs: 10000, signal })
+  } catch (error) {
+    // UV4 may already have created the log before the spawn/abort failed, so the
+    // temp file leaks on this path too if we just rethrow.
+    await discardBuildLog(logPath)
+    throw error
+  }
+  const { exitCode, stdout, stderr } = outcome
   const elapsedSec = Math.round((Date.now() - started) / 100) / 10
 
   let log = ''
@@ -240,6 +280,10 @@ export async function buildProject(run, options) {
     logAvailable = false
     log = [stdout, stderr].filter(Boolean).join('\n')
   }
+  // The log is in memory now, so the temp file has served its purpose. Both the
+  // read path and the read-failure path fall through here, which is why the
+  // cleanup sits after the try/catch rather than inside each branch.
+  await discardBuildLog(logPath)
 
   const { errors, warnings, translated } = parseBuildLog(log)
   const logLines = log.split(/\r?\n/)
@@ -260,6 +304,8 @@ export async function buildProject(run, options) {
     warnings,
     translated,
     logAvailable,
+    // Kept in the contract for reports/UI that name the log's origin, but the
+    // file itself is already deleted by now — re-reading it will fail.
     logPath,
     log,
   }

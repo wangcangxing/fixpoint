@@ -50,13 +50,7 @@ import {
 } from '../keil-skills.mjs'
 import { DEFAULT_PRICING, TokenMeter } from '../keil-tokens.mjs'
 import { composeUserContent, pickAutoSkill } from '../keil-skill-inject.mjs'
-import { STCGAL_BAUDS, STCGAL_PROTOCOLS, discoverStcgal, listSerialPorts, startStcgalFlash } from '../keil-flash.mjs'
-import {
-  discoverUniversalFlasher,
-  launchUniversalFlasherGui,
-  listUniversalProbes,
-  startUniversalFlash,
-} from '../keil-universal-flasher.mjs'
+import { handleFlashRoute } from './routes/flash-routes.mjs'
 import { installSkill, uninstallSkill } from '../keil-skill-install.mjs'
 import { DEFAULT_DEVICE, c51ProjectXml, parseWorkspace, starterSource, workspaceXml } from '../keil-project.mjs'
 import { createChatHistoryStore } from '../keil-chat-history.mjs'
@@ -2877,181 +2871,22 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ...result, mode: 'openai', skill: skill.name, skillAuto: skill.auto })
   }
 
-  /* ---------- STC ISP flashing (never automatic: only the 烧录 button gets here) ---------- */
-
-  if (url.pathname === '/api/flash/status') {
-    const probe = await discoverStcgal(run, settings.flash?.python ?? '')
-    const ports = await listSerialPorts(run)
-    return sendJson(res, 200, {
-      ...probe,
-      ports,
-      busy: Boolean(activeFlash),
-      flash: settings.flash ?? {},
-      protocols: STCGAL_PROTOCOLS,
-      bauds: STCGAL_BAUDS,
-    })
-  }
-
-  if (url.pathname === '/api/flash/cancel') {
-    const had = Boolean(activeFlash)
-    if (activeFlash) activeFlash.cancel()
-    // Do NOT end the SSE here: `done` still arrives on the open stream with
-    // cancelled:true, which is how the UI learns the flash actually stopped.
-    return sendJson(res, 200, { cancelled: had })
-  }
-
-  if (url.pathname === '/api/flash/start') {
-    if (activeFlash) return sendJson(res, 409, { error: '已有烧录任务在运行' })
-    const body = await readBody(req)
-    const project = body.project || settings.project
-    const cfg = settings.flash ?? {}
-    let filePath = typeof body.filePath === 'string' ? body.filePath.trim() : ''
-    if (!filePath) {
-      const info = project ? await readProjectInfo(project).catch(() => undefined) : undefined
-      if (!info?.hexPath || !info.createHexFile) {
-        return sendJson(res, 400, {
-          error: '当前工程没有生成 hex：请在 Keil 工程选项里勾选 Create Hex File 并重新编译，或直接指定固件文件',
-        })
-      }
-      if (!(await statOrNull(info.hexPath))) {
-        return sendJson(res, 400, { error: `找不到 hex 文件：${info.hexPath}（请先编译，或勾选 Create Hex File）` })
-      }
-      filePath = info.hexPath
-    }
-    const port = String(body.port || cfg.port || '').trim()
-    if (!port) return sendJson(res, 400, { error: '未选择串口（COM口）' })
-    const probe = await discoverStcgal(run, cfg.python ?? '')
-    if (!probe.python) return sendJson(res, 400, { error: probe.error || '找不到可用的 Python / stcgal' })
-
-    const baud = Number(body.baud ?? cfg.baud ?? 115200) || 115200
-    const protocol = String(body.protocol || cfg.protocol || 'auto')
-    const autoreset = body.autoreset === undefined ? cfg.autoreset === true : body.autoreset === true
-    // Persist only the choices, never the discovered python path (it is machine data).
-    await saveSettings({ flash: { port, baud, protocol, autoreset } }).catch(() => undefined)
-
-    res.writeHead(200, {
-      'content-type': 'text/event-stream; charset=utf-8',
-      'cache-control': 'no-cache',
-      connection: 'keep-alive',
-    })
-    let clientGone = false
-    res.on('close', () => {
-      if (res.writableEnded) return
-      clientGone = true
-      // Losing the UI must not leave an uncontrolled writer holding the COM
-      // port. Closing the modal does NOT close this response and does not cancel.
-      if (activeFlash) activeFlash.cancel()
-    })
-    const frame = (payload) => {
-      if (!clientGone && !res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`)
-    }
-    const task = startStcgalFlash({
-      python: probe.python,
-      port,
-      filePath,
-      baud,
-      protocol,
-      autoreset,
-      send(event) {
-        if (event.kind === 'status') frame({ status: event.status })
-        else if (event.kind === 'progress') frame({ progress: { percent: event.percent, detail: event.detail } })
-        else if (event.kind === 'log') frame({ log: event.text })
-      },
-    })
-    activeFlash = task
-    try {
-      const outcome = await task.done
-      frame({ done: outcome })
-      return res.end()
-    } finally {
-      if (activeFlash === task) activeFlash = null
-    }
-  }
-
-  /* ---------- Universal MCU Flasher bridge (STC/STM32/ESP/WCH/AVR) ---------- */
-  if (url.pathname === '/api/universal-flash/status') {
-    const [bridge, ports, probes] = await Promise.all([
-      discoverUniversalFlasher(run),
-      listSerialPorts(run),
-      listUniversalProbes(run),
-    ])
-    return sendJson(res, 200, {
-      ...bridge,
-      ports,
-      probes,
-      busy: Boolean(activeFlash),
-    })
-  }
-
-  if (url.pathname === '/api/universal-flash/open-gui') {
-    try {
-      const result = launchUniversalFlasherGui()
-      return sendJson(res, 200, result)
-    } catch (err) {
-      return sendJson(res, 404, { ok: false, error: err.message })
-    }
-  }
-
-  if (url.pathname === '/api/universal-flash/cancel') {
-    const had = Boolean(activeFlash)
-    if (activeFlash) activeFlash.cancel()
-    return sendJson(res, 200, { ok: true, had })
-  }
-
-  if (url.pathname === '/api/universal-flash/start') {
-    if (activeFlash) return sendJson(res, 409, { error: '已有烧录任务在运行' })
-    const body = await readJson(req)
-    const mode = String(body.mode ?? '').trim()
-    if (!mode) return sendJson(res, 400, { error: '缺少 mode 参数' })
-
-    const project = settings.project ?? ''
-    const info = project ? await readProjectInfo(project).catch(() => undefined) : undefined
-    const filePath = String(body.filePath ?? '').trim() || (info?.hexPath ?? '')
-    if (!filePath) return sendJson(res, 400, { error: '缺少固件路径（当前工程也还没有生成 hex）' })
-
-    res.writeHead(200, {
-      'content-type': 'text/event-stream; charset=utf-8',
-      'cache-control': 'no-cache',
-      connection: 'keep-alive',
-    })
-    let clientGone = false
-    res.on('close', () => {
-      if (res.writableEnded) return
-      clientGone = true
-      if (activeFlash) activeFlash.cancel()
-    })
-    const frame = (payload) => {
-      if (!clientGone && !res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`)
-    }
-
-    const task = startUniversalFlash({
-      mode,
-      filePath,
-      port: body.port ? String(body.port).trim() : '',
-      baud: body.baud ? Number(body.baud) : undefined,
-      target: body.target ? String(body.target).trim() : undefined,
-      address: body.address ? String(body.address).trim() : undefined,
-      transport: body.transport ? String(body.transport).trim() : undefined,
-      programmer: body.programmer ? String(body.programmer).trim() : undefined,
-      handshake: body.handshake ? Number(body.handshake) : undefined,
-      trim: body.trim ? Number(body.trim) : undefined,
-      eepromFile: body.eepromFile ? String(body.eepromFile).trim() : undefined,
-      probeId: body.probeId ? String(body.probeId).trim() : undefined,
-      dryRun: Boolean(body.dryRun),
-      send(event) {
-        if (event.kind === 'progress') frame({ progress: { percent: event.percent, detail: event.detail } })
-        else if (event.kind === 'log') frame({ log: event.text })
-      },
-    })
-    activeFlash = task
-    try {
-      const outcome = await task.done
-      frame({ done: outcome })
-      return res.end()
-    } finally {
-      if (activeFlash === task) activeFlash = null
-    }
-  }
+  /* ---------- STC ISP & Universal MCU Flasher routes ---------- */
+  const flashHandled = await handleFlashRoute({
+    req,
+    res,
+    url,
+    settings,
+    saveSettings,
+    run,
+    readBody,
+    sendJson,
+    readProjectInfo,
+    statOrNull,
+    getActiveFlash: () => activeFlash,
+    setActiveFlash: (next) => { activeFlash = next },
+  })
+  if (flashHandled) return
 
   return sendJson(res, 404, { error: `unknown api route: ${url.pathname}` })
 }

@@ -39,6 +39,11 @@ export const DEFAULT_PRICING = [
 /** Role framing overhead (rough): every message costs a few tokens of envelope. */
 export const ROLE_FRAMING_TOKENS = 4
 
+function nonNegativeNumber(value, fallback = 0) {
+  const number = Number(value)
+  return Number.isFinite(number) && number >= 0 ? number : fallback
+}
+
 /** Heuristic price of one model-visible message, independent of any route. */
 export function estimateMessageTokens(message, framing = ROLE_FRAMING_TOKENS) {
   // Multimodal content is an array of parts. Stringifying it would read the base64
@@ -52,14 +57,15 @@ export function estimateMessageTokens(message, framing = ROLE_FRAMING_TOKENS) {
     : typeof message?.content === 'string'
       ? message.content
       : JSON.stringify(message?.content ?? '')
-  return estimateTokens(content) + framing
+  return estimateTokens(content) + nonNegativeNumber(framing, ROLE_FRAMING_TOKENS)
 }
 
 /** Longest-prefix route lookup; the empty prefix is the fallback. */
 export function pricingFor(model, pricing = DEFAULT_PRICING) {
   const wanted = String(model ?? '')
   let best = null
-  for (const entry of pricing) {
+  for (const entry of Array.isArray(pricing) ? pricing : []) {
+    if (!entry || typeof entry.prefix !== 'string') continue
     if (wanted.startsWith(entry.prefix) && (!best || entry.prefix.length > best.prefix.length)) best = entry
   }
   return best ?? { prefix: '', input: 0, output: 0, currency: 'CNY' }
@@ -67,7 +73,7 @@ export function pricingFor(model, pricing = DEFAULT_PRICING) {
 
 /** Cost of a token count under a route price (per 1M). */
 export function costOf(tokens, perMillion) {
-  return (Number(tokens) || 0) * (Number(perMillion) || 0) / 1_000_000
+  return nonNegativeNumber(tokens) * nonNegativeNumber(perMillion) / 1_000_000
 }
 
 /**
@@ -114,12 +120,12 @@ export class TokenMeter {
   observeSurface(header, messages) {
     const route = pricingFor(header?.model, this.pricing)
     const baseSeq = this.logRevision
-    this.nodes = messages.map((message, index) => {
+    this.nodes = (Array.isArray(messages) ? messages : []).map((message, index) => {
       const heuristicTokens = estimateMessageTokens(message)
       return {
         seq: baseSeq + index + 1,
         role: message?.role ?? '?',
-        tokens: Math.max(1, Math.round(heuristicTokens * (route.multiplier ?? 1))),
+        tokens: Math.max(1, Math.round(heuristicTokens * nonNegativeNumber(route.multiplier, 1))),
         heuristicTokens,
       }
     })
@@ -136,9 +142,9 @@ export class TokenMeter {
 
   /** Record one successful provider call: usage numbers plus the envelope used. */
   observeUsage(usage, { header = this.header } = {}) {
-    const prompt = Number(usage?.prompt_tokens ?? usage?.promptTokens ?? 0)
-    const completion = Number(usage?.completion_tokens ?? usage?.completionTokens ?? 0)
-    const total = Number(usage?.total_tokens ?? usage?.totalTokens ?? prompt + completion)
+    const prompt = nonNegativeNumber(usage?.prompt_tokens ?? usage?.promptTokens)
+    const completion = nonNegativeNumber(usage?.completion_tokens ?? usage?.completionTokens)
+    const total = nonNegativeNumber(usage?.total_tokens ?? usage?.totalTokens, prompt + completion)
     if (!total && !prompt && !completion) return this.measure()
     this.anchor = {
       envelope: canonicalEnvelope(header),
@@ -189,7 +195,7 @@ export class TokenMeter {
       surfaceTokens,
       nodes: this.nodes.map((node) => ({ ...node })),
       // IDE extension (not part of the DSH shape): a cost estimate under the route.
-      route: { model: this.header.model, input: route.input, output: route.output, currency: route.currency },
+      route: { model: this.header.model ?? '', input: route.input, output: route.output, currency: route.currency },
       cost: {
         surface: costOf(surfaceTokens, route.input),
         lastCall: reusable
@@ -211,6 +217,8 @@ export class TokenMeter {
 
   reset() {
     this.nodes = []
+    this.header = {}
+    this.envelope = ''
     this.anchor = null
     this.observations = []
     this.logRevision = 0

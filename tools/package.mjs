@@ -42,7 +42,7 @@ const ENGINES = [
 await rm(stage, { recursive: true, force: true })
 await mkdir(stage, { recursive: true })
 
-for (const entry of ['electron-main.mjs', 'external-url.mjs', 'server.mjs', 'public', 'skills', 'prompts.json']) {
+for (const entry of ['electron-main.mjs', 'external-url.mjs', 'server.mjs', 'routes', 'public', 'skills', 'prompts.json']) {
   await cp(join(appDir, entry), join(stage, entry), { recursive: true })
 }
 for (const name of ENGINES) {
@@ -59,6 +59,12 @@ if (rewrites === 0) {
   console.error('no ../keil-*.mjs imports were rewritten — check the import style')
   process.exit(1)
 }
+
+// Rewrite `../../keil-x.mjs` → `../keil-x.mjs` inside staged `routes/`.
+const flashRoutesPath = join(stage, 'routes', 'flash-routes.mjs')
+const routesBefore = await readFile(flashRoutesPath, 'utf8')
+const routesAfter = routesBefore.replace(/from '\.\.\/\.\.\/(keil-[\w-]+\.mjs)'/g, "from '../$1'")
+await writeFile(flashRoutesPath, routesAfter, 'utf8')
 
 // Monaco is served from node_modules at runtime, so only `min` needs to travel.
 const monacoSource = join(appDir, 'node_modules', 'monaco-editor', 'min')

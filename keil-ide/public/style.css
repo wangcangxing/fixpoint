@@ -24,19 +24,25 @@ body { display: flex; flex-direction: column; height: 100vh; }
 
 .toolbar {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  row-gap: 4px;
-  /* Readability first: wrap when the chips do not fit. (A nowrap version looked
-     tidy but truncated every chip AND the author credit.) */
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 4px;
   padding: 6px 10px;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
   flex: 0 0 auto;
 }
-/* Buttons are never squeezed: the chips and the spacer give way first. */
-.toolbar > button { flex: 0 0 auto; }
+.toolbar-row { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.toolbar-main { flex-wrap: wrap; }
+.toolbar-group { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.toolbar-group > button, .toolbar-group > select { flex: 0 0 auto; }
+.toolbar-brand { gap: 8px; }
+.toolbar-project { flex: 0 1 360px; }
+.toolbar-project select { flex: 1 1 auto; min-width: 100px; }
+.toolbar-build-actions, .toolbar-project-actions { flex-wrap: wrap; }
+.toolbar-label, .toolbar-group-title { color: var(--dim); font-size: 11px; white-space: nowrap; }
+.toolbar-divider { width: 1px; height: 18px; background: var(--line); flex: 0 0 1px; }
+.toolbar-status-row { padding-top: 3px; border-top: 1px solid var(--line); }
+.toolbar-status { flex: 1 1 auto; flex-wrap: wrap; gap: 5px; }
 .brand { font-weight: 600; margin-right: 2px; flex: 0 0 auto; }
 .brand b { color: var(--accent); }
 /* Author credit: never truncated (it is the one thing that must always read). */
@@ -48,6 +54,19 @@ body { display: flex; flex-direction: column; height: 100vh; }
   opacity: 0.9;
 }
 .spacer { flex: 1 1 0; min-width: 0; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.toolbar-language { display: flex; align-items: center; flex: 0 0 auto; max-width: 100%; margin-left: 4px; }
+.toolbar-language select { flex: 0 1 132px; min-width: 104px; max-width: 132px; font-size: 12px; }
 /* Chips shrink and truncate rather than widening the toolbar. */
 .toolbar .chip { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; max-width: 38vw; }
 #project { flex: 1 1 220px; min-width: 110px; }
@@ -59,8 +78,18 @@ button {
   border-radius: 4px;
   padding: 4px 10px;
   cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  transition: background-color 0.12s ease, border-color 0.12s ease, transform 0.06s ease;
 }
-button:hover:not(:disabled) { border-color: var(--accent); }
+button:hover:not(:disabled) { border-color: var(--accent); background-color: #343a45; }
+button:active:not(:disabled) { background-color: #1f4f9d; border-color: var(--accent); transform: translateY(1px); }
+button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible,
+input[type="checkbox"]:focus-visible, .splitter:focus-visible, a:focus-visible, summary:focus-visible,
+.files .node-row:focus-visible, .workspace-list .row:focus-visible, .problems li:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 button:disabled { opacity: 0.5; cursor: default; }
 button.primary { background: #2a4a86; border-color: #3a63b0; }
 /* Compact buttons for pane titles (新建 / 打开 in the file pane). */
@@ -72,8 +101,14 @@ select, textarea, input[type="text"] {
   border-radius: 4px;
   padding: 4px 6px;
   font: inherit;
+  max-width: 100%;
+  min-width: 0;
 }
-#project { max-width: 460px; }kbd {
+select:hover:not(:disabled), textarea:hover:not(:disabled), input[type="text"]:hover:not(:disabled) { border-color: #3a63b0; }
+select:disabled, textarea:disabled, input[type="text"]:disabled { opacity: 0.5; cursor: default; }
+input[type="checkbox"] { accent-color: var(--accent); flex: 0 0 auto; }
+#project { max-width: 460px; }
+kbd {
   font: 11px monospace;
   background: #16181c;
   border: 1px solid var(--line);
@@ -178,8 +213,26 @@ main { flex: 1 1 auto; display: flex; min-height: 0; min-width: 0; overflow: hid
 .workspace-list .row .bad { color: var(--warn); }
 .hidden { display: none; }
 
-.editor { flex: 1 1 auto; border-left: none; border-right: none; min-width: 0; position: relative; }
-#editor { width: 100%; height: 100%; }
+.editor { flex: 1 1 auto; border-left: none; border-right: none; min-width: 0; position: relative; display: flex; flex-direction: column; }
+#editor { width: 100%; height: 100%; flex: 1 1 auto; min-height: 0; }
+.file-tab {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 7px; min-width: 0;
+  padding: 5px 9px; border-bottom: 1px solid var(--line); background: #1b1e24;
+  color: #cfe0ff; font-size: 12px;
+}
+.file-tab-name { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-tab-path { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); font-size: 11px; }
+.dirty-dot { color: var(--warn); font-size: 9px; }
+.file-tab.hidden { display: none; }
+.empty-state {
+  position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 8px; padding: 28px;
+  text-align: center; background: var(--panel); color: var(--dim);
+}
+.empty-state.hidden { display: none; }
+.empty-state h2 { margin: 0; color: var(--fg); font-size: 18px; }
+.empty-state p { max-width: 420px; margin: 0 0 8px; line-height: 1.7; }
+.empty-state-actions { display: flex; gap: 8px; }
 
 /* AI diff layer: covers the editor, splits it into 当前文件 | AI 建议. */
 #diff-view {
@@ -211,6 +264,9 @@ main { flex: 1 1 auto; display: flex; min-height: 0; min-width: 0; overflow: hid
 /* Clip, not expand: the reply area and the composer both live in here, and a pane
    taller than its box used to push the composer past the window's bottom edge. */
 .chat-body { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; min-width: 0; overflow: hidden; }
+.chat-toolbar { display: flex; align-items: center; gap: 5px; flex: 0 0 auto; flex-wrap: wrap; padding: 4px 8px; border-bottom: 1px solid var(--line); background: #1b1e24; }
+.chat-toolbar button { flex: 0 1 auto; min-width: 0; white-space: normal; }
+#btn-stop-chat:not(:disabled) { border-color: #6b2f2f; color: var(--err); }
 
 /* Minimised AI panel: a narrow vertical rail, not a closed panel. */
 .chat.minimized { flex: 0 0 42px; }
@@ -312,12 +368,25 @@ body.resizing-v { cursor: row-resize; user-select: none; }
 .msg .md { white-space: normal; }
 .msg .md > *:first-child { margin-top: 0; }
 .msg .md > *:last-child { margin-bottom: 0; }
+/* A streaming bubble splits its content into .md-stable (append-only) and .md-tail
+   (re-rendered each frame). Those two are wrappers, not content: `display: contents`
+   keeps them out of the box tree so paragraph margins still collapse across the seam
+   (without it the seam gained a phantom 4px and the bubble's first/last block got
+   its margin back, because `:first-child` no longer matched the real block). */
+.msg .md > .md-stable, .msg .md > .md-tail { display: contents; }
+.msg .md > .md-stable > *:first-child { margin-top: 0; }
+.msg .md > .md-stable > *:last-child,
+.msg .md > .md-tail > *:last-child { margin-bottom: 0; }
 .msg .md h3, .msg .md h4, .msg .md h5, .msg .md h6 { margin: 10px 0 4px; font-size: 13px; color: #cfe0ff; }
 .msg .md p { margin: 4px 0; }
 .msg .md ul, .msg .md ol { margin: 4px 0; padding-left: 20px; }
 .msg .md li { margin: 2px 0; }
+.msg .md .code-block { position: relative; margin: 6px 0; }
+.msg .md .code-copy { position: absolute; z-index: 2; top: 3px; right: 3px; opacity: 0.75; background: #242832; }
+.msg .md .code-block:hover .code-copy, .msg .md .code-copy:focus-visible { opacity: 1; }
+.msg .md .code-block pre { padding-right: 58px; }
 .msg .md pre {
-  margin: 6px 0;
+  margin: 0;
   padding: 6px 8px;
   background: #16181c;
   border: 1px solid var(--line);
@@ -401,15 +470,17 @@ body.resizing-v { cursor: row-resize; user-select: none; }
 .chat-images .chip-img button { padding: 0 4px; font-size: 12px; line-height: 1; }
 .chat-images .chip-img.warn { border-color: var(--warn); color: var(--warn); }
 .chat.drag-over { outline: 2px dashed var(--accent); outline-offset: -2px; }
-.chat .row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-size: 12px; flex-wrap: wrap; }
-.chat .row label { white-space: nowrap; }
-.chat .row button { flex: 0 0 auto; white-space: nowrap; }
+.chat .row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-size: 12px; flex-wrap: wrap; min-width: 0; }
+.chat .row label { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.chat .row label:has(input[type="checkbox"]) { display: inline-flex; align-items: center; gap: 5px; flex: 0 1 auto; }
+.chat .row button { flex: 0 1 auto; min-width: 0; white-space: normal; }
 .chat .row select { flex: 1 1 120px; min-width: 0; }
 /* The skill description next to the picker truncates instead of wrapping the row. */
 #skill-hint { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat #btn-apply { margin: 0 8px 8px; }
+.chat #btn-apply { max-width: calc(100% - 16px); margin: 0 8px 8px; white-space: normal; }
 
-.problems { flex: 0 0 var(--problems-h, clamp(80px, 15vh, 170px)); min-height: 44px; border-top: none; display: flex; flex-direction: column; }
+.problems { flex: 0 0 var(--problems-h, clamp(80px, 15vh, 170px)); min-height: 44px; border-top: none; display: flex; flex-direction: column; transition: flex-basis 0.15s ease; }
+.problems.empty { flex-basis: 44px; }
 .problems li { padding: 2px 6px; cursor: pointer; display: flex; gap: 8px; }
 .problems li:hover { background: #2a2e36; }
 .problems li.error { color: var(--err); }
@@ -443,9 +514,10 @@ body.resizing-v { cursor: row-resize; user-select: none; }
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
 }
 .modal-box h3 { margin: 0 0 10px; font-size: 15px; }
-.field { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
-.field > span { flex: 0 0 92px; color: var(--dim); font-size: 12px; }
+.field { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; min-width: 0; }
+.field > span { flex: 0 0 92px; min-width: 0; color: var(--dim); font-size: 12px; overflow-wrap: anywhere; }
 .field input, .field select { flex: 1 1 auto; min-width: 0; }
+.field .device-pick { flex: 1 1 auto; }
 .hint { color: var(--dim); font-size: 12px; line-height: 1.6; margin: 10px 0; }
 .hint code {
   background: #16181c;
@@ -454,7 +526,8 @@ body.resizing-v { cursor: row-resize; user-select: none; }
   padding: 0 4px;
   font: 11px monospace;
 }
-.modal-row { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
+.modal-row { display: flex; gap: 8px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
+.modal-row > button, .modal-row > select { flex: 0 0 auto; }
 
 /* Device picker (new-project dialog): the list is drawn by app.js, not a <datalist>,
    so it can show the vendor and memory state on the same row. */
@@ -543,8 +616,9 @@ body.resizing-v { cursor: row-resize; user-select: none; }
 
 /* ---- settings dialog: tab list + panes ---- */
 .modal-box.wide { width: min(940px, 96vw); }
-.settings-head { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
-.settings-head h3 { margin: 0; }
+.settings-head { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; flex-wrap: wrap; min-width: 0; }
+.settings-head h3 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.settings-head > .chip, .settings-head > .dim { min-width: 0; overflow-wrap: anywhere; }
 .settings-body { display: flex; gap: 14px; margin-top: 10px; flex: 1 1 auto; min-height: 0; overflow: hidden; }
 .settings-tabs { display: flex; flex-direction: column; gap: 4px; flex: 0 0 clamp(96px, 13vw, 132px); overflow: auto; }
 .settings-tabs .tab {
@@ -585,18 +659,53 @@ body.resizing-v { cursor: row-resize; user-select: none; }
   word-break: break-word;
 }
 
-/* Narrow windows: the tab list moves above the panes and scrolls sideways. */
+/* English labels are longer: give fields and tabs room instead of clipping them. */
+body.lang-en .field > span { flex-basis: 154px; }
+body.lang-en .settings-tabs { flex-basis: clamp(132px, 17vw, 178px); }
+body.lang-en .settings-tabs .tab { white-space: normal; line-height: 1.35; }
+body.lang-en .chat-controls { min-height: 312px; }
+body.lang-en .chat .pane-title { white-space: normal; flex-wrap: wrap; }
+body.lang-en .toolbar-label, body.lang-en .toolbar-group-title { font-size: 12px; }
+body.lang-en .workspace-bar { flex-wrap: wrap; }
+body.lang-en .workspace-bar select { flex-basis: 100%; }
+body.lang-en .toolbar-project, body.lang-en .toolbar-project-actions { max-width: 100%; }
+
+/* Narrow windows: the tab list moves above the panes and scrolls horizontally. */
 @media (max-width: 820px) {
   .settings-body { flex-direction: column; gap: 8px; }
   .settings-tabs { flex: 0 0 auto; flex-direction: row; overflow-x: auto; overflow-y: hidden; }
-  .settings-tabs .tab { white-space: nowrap; }
-  .field > span { flex: 0 0 76px; }
+  .settings-tabs .tab { white-space: nowrap; flex: 0 0 auto; }
+  .field > span, body.lang-en .field > span { flex: 0 0 112px; }
   .modal-box.wide { width: 96vw; }
+  .diff-bar { flex-wrap: wrap; }
+  .empty-state-actions { flex-wrap: wrap; justify-content: center; }
+}
+
+/* Stack long labels above controls before either side can clip English text. */
+@media (max-width: 620px) {
+  .modal { padding: 8px; }
+  .modal-box, .modal-box.wide { width: 100%; padding: 10px 12px; }
+  .field, #flash-modal .modal-row .field { flex: 1 1 100%; flex-wrap: wrap; gap: 6px; }
+  .field > span, body.lang-en .field > span { flex: 1 1 100%; }
+  .field > input, .field > select, .field > textarea, .field > .device-pick { flex: 1 1 100%; }
+  .field > input[type="checkbox"] { flex: 0 0 auto; }
+  .modal-row > button, .modal-row > select { flex: 0 1 auto; max-width: 100%; }
+  .settings-head > .spacer { display: none; }
+  .settings-head > button { margin-left: auto; }
+  .chat-controls { min-height: 0; }
+  body.lang-en .chat-controls { min-height: 0; }
+  .chat textarea { resize: none; }
 }
 
 /* Short windows: keep the dialog usable instead of overflowing. */
 @media (max-height: 600px) {
   .modal-box { max-height: 96vh; padding: 10px 12px; }
-  .settings-body { min-height: 180px; }
+  .settings-body { min-height: 0; }
   #skills-roots, #about-doctor { max-height: 96px; }
+}
+
+/* Respect OS motion preferences while retaining immediate interaction feedback. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+  button:active:not(:disabled) { transform: none; }
 }

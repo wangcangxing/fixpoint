@@ -12,6 +12,7 @@
 import { app, BrowserWindow, nativeTheme, shell } from 'electron'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { safeExternalUrl } from './external-url.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const PORT = Number(process.env.KEIL_IDE_PORT ?? 4870)
@@ -45,7 +46,7 @@ if (app.isPackaged) {
 }
 
 // Start the HTTP host in this process (top-level await so the window never races it).
-await import('./server.mjs')
+const host = await import('./server.mjs')
 
 /** Wait until the host answers, so the window never shows a connection error. */
 async function waitForHost(timeoutMs = 20000) {
@@ -81,11 +82,22 @@ function createWindow() {
   })
   win.once('ready-to-show', () => win.show())
   win.loadURL(URL_BASE)
-  // Anything the page tries to open in a new window goes to the system browser.
+  // Only ordinary web/mail links leave the app. Dangerous schemes never reach
+  // the OS shell, and every popup remains denied inside the application window.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url)
+    const safe = safeExternalUrl(url)
+    if (safe) shell.openExternal(safe).catch(() => {})
     return { action: 'deny' }
   })
+  // A link with target=_self must not replace the trusted local UI with a
+  // remote origin (or a file: document). Popups above remain external.
+  win.webContents.on('will-navigate', (event, url) => {
+    if (url === URL_BASE) return
+    event.preventDefault()
+    const safe = safeExternalUrl(url)
+    if (safe) shell.openExternal(safe).catch(() => {})
+  })
+  win.webContents.on('will-attach-webview', (event) => event.preventDefault())
   return win
 }
 
@@ -102,4 +114,17 @@ app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => {
   app.quit()
+})
+
+// Close the in-process HTTP host once. Without this, an open SSE/keep-alive socket
+// can linger until Electron force-kills the process; the second before-quit passes
+// through after `quitting` is set, so there is no quit loop.
+let quitting = false
+app.on('before-quit', (event) => {
+  if (quitting) return
+  event.preventDefault()
+  quitting = true
+  Promise.resolve(host.closeServer?.())
+    .catch((error) => process.stderr.write(`8051 Studio: host close failed: ${error.message}\n`))
+    .finally(() => app.quit())
 })

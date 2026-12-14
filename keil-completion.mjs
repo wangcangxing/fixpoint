@@ -241,7 +241,8 @@ export function postprocessCompletion(raw, options = {}) {
 }
 
 /**
- * Prefix-keyed LRU cache, ported from Continue's `AutocompleteLruCache`.
+ * Prefix-keyed LRU cache with a caller-supplied context namespace, ported from
+ * Continue's `AutocompleteLruCache`.
  *
  * Its trick: the key is the code before the cursor, so a later query that merely
  * typed MORE characters can reuse the stored answer — strip the characters the
@@ -272,11 +273,11 @@ export class CompletionLruCache {
     this.entries.set(key, entry)
   }
 
-  put(prefix, completion) {
+  put(prefix, completion, context = '') {
     const key = String(prefix ?? '').slice(-this.keyLength)
     if (!key) return
     this.entries.delete(key)
-    this.entries.set(key, { completion: String(completion ?? ''), at: Date.now() })
+    this.entries.set(key, { completion: String(completion ?? ''), context: String(context ?? ''), at: Date.now() })
     while (this.entries.size > this.capacity) {
       this.entries.delete(this.entries.keys().next().value)
     }
@@ -284,16 +285,17 @@ export class CompletionLruCache {
 
   /**
    * @param {string} prefix - the code before the cursor now.
-   * @param {{maxShift?: number, now?: number}} options
+   * @param {{maxShift?: number, now?: number, context?: string}} options
    * @returns {{text: string, shift: number, exact: boolean} | undefined}
    */
   get(prefix, options = {}) {
-    const { maxShift = 8, now = Date.now() } = options
+    const { maxShift = 8, now = Date.now(), context = '' } = options
+    const wantedContext = String(context ?? '')
     const query = String(prefix ?? '').slice(-this.keyLength)
     if (!query) return undefined
 
     const exact = this.entries.get(query)
-    if (exact && (!this.ttlMs || now - exact.at < this.ttlMs)) {
+    if (exact && exact.context === wantedContext && (!this.ttlMs || now - exact.at < this.ttlMs)) {
       this.hits += 1
       this.#touch(query, exact)
       return { text: exact.completion, shift: 0, exact: true }
@@ -310,6 +312,7 @@ export class CompletionLruCache {
     const linePrefix = query.slice(query.lastIndexOf('\n') + 1)
     const candidates = []
     for (const [key, entry] of this.entries) {
+      if (entry.context !== wantedContext) continue
       if (this.ttlMs && now - entry.at >= this.ttlMs) continue
       let typed = ''
       if (query.length > key.length && query.startsWith(key)) {
