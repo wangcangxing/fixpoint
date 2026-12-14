@@ -19,12 +19,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  * Order: `UNIVERSAL_FLASHER_DIR` env -> sibling `../universal-flasher` -> `D:\program\universal-flasher`.
  */
 export function resolveUniversalFlasherRoot(overrideDir = '') {
-  const candidates = [
-    overrideDir,
-    process.env.UNIVERSAL_FLASHER_DIR,
-    path.resolve(__dirname, '..', 'universal-flasher'),
-    'D:\\program\\universal-flasher',
-  ].filter(Boolean);
+  const candidates = overrideDir
+    ? [overrideDir]
+    : [
+        process.env.UNIVERSAL_FLASHER_DIR,
+        path.resolve(__dirname, '..', 'universal-flasher'),
+        'D:\\program\\universal-flasher',
+      ].filter(Boolean);
 
   for (const dir of candidates) {
     const cliPath = path.join(dir, 'src', 'cli', 'flasher-cli.js');
