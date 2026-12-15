@@ -3944,6 +3944,119 @@ async function workspaceRemove(project) {
   await loadWorkspace()
 }
 
+/* ---------- devtools modal (C51 lint / memory map / timer / SFR / pipeline) ---------- */
+
+function openDevtools() {
+  const modal = $('devtools-modal')
+  if (modal) modal.classList.remove('hidden')
+}
+
+function closeDevtools() {
+  const modal = $('devtools-modal')
+  if (modal) modal.classList.add('hidden')
+}
+
+function setDevOutput(id, text) {
+  const box = $(id)
+  if (box) box.textContent = String(text ?? '')
+}
+
+async function devLint() {
+  const source = state.editor ? state.editor.getValue() : (state.current?.text ?? '')
+  if (!String(source).trim()) {
+    setDevOutput('dev-lint-output', t('当前没有打开的文件'))
+    return
+  }
+  setDevOutput('dev-lint-output', t('检查中…'))
+  try {
+    const data = await post('/api/project/lint-c51', { source, filePath: state.current?.path ?? '' })
+    const diags = data.diagnostics ?? []
+    const lines = [t('C51 静态检查：{errors} 错误 / {warnings} 警告', { errors: data.errors ?? 0, warnings: data.warnings ?? 0 })]
+    for (const d of diags) {
+      lines.push(`[${d.rule || 'lint'}] ${d.severity || 'info'}${d.line != null ? ` L${d.line}` : ''}: ${d.message || ''}`)
+    }
+    if (!diags.length) lines.push(t('未发现问题'))
+    setDevOutput('dev-lint-output', lines.join('\n'))
+  } catch (error) {
+    setDevOutput('dev-lint-output', t('检查失败: {error}', { error: error.message }))
+  }
+}
+
+async function devMemory() {
+  const project = state.settings.project || ''
+  if (!project) {
+    setDevOutput('dev-memory-output', t('还没有打开工程'))
+    return
+  }
+  setDevOutput('dev-memory-output', t('分析中…'))
+  try {
+    const data = await api(`/api/project/memory?project=${encodeURIComponent(project)}`)
+    if (!data.ok) {
+      setDevOutput('dev-memory-output', data.error || t('分析失败'))
+      return
+    }
+    const summary = data.summary ?? {}
+    const lines = [
+      t('工程: {project} ｜ 器件: {device}', { project: data.project || project, device: data.device || '—' }),
+      data.reportMarkdown || JSON.stringify(summary, null, 2),
+    ]
+    setDevOutput('dev-memory-output', lines.join('\n'))
+  } catch (error) {
+    setDevOutput('dev-memory-output', t('分析失败: {error}', { error: error.message }))
+  }
+}
+
+async function devTimer() {
+  const kind = $('dev-timer-kind').value
+  const params = new URLSearchParams({ kind, foscMHz: $('dev-timer-fosc').value })
+  if (kind === 'uart1') params.set('baud', $('dev-timer-baud').value)
+  else {
+    params.set('periodUs', $('dev-timer-period').value)
+    params.set('mode', $('dev-timer-mode').value)
+  }
+  try {
+    const data = await api(`/api/timer/calc?${params.toString()}`)
+    setDevOutput('dev-timer-output', JSON.stringify(data, null, 2))
+  } catch (error) {
+    setDevOutput('dev-timer-output', t('计算失败: {error}', { error: error.message }))
+  }
+}
+
+async function devSfr() {
+  const q = $('dev-sfr-q').value.trim()
+  const device = $('dev-sfr-device').value.trim()
+  const params = new URLSearchParams({ q })
+  if (device) params.set('device', device)
+  try {
+    const data = await api(`/api/sfr/lookup?${params.toString()}`)
+    const lines = [t('来源: {source} ｜ 命中 {count}/{total}', { source: data.source || '—', count: data.count ?? 0, total: data.total ?? 0 })]
+    for (const m of data.matches ?? []) lines.push(JSON.stringify(m))
+    if (!(data.matches ?? []).length) lines.push(t('未找到匹配的 SFR'))
+    setDevOutput('dev-sfr-output', lines.join('\n'))
+  } catch (error) {
+    setDevOutput('dev-sfr-output', t('查询失败: {error}', { error: error.message }))
+  }
+}
+
+async function devPipeline(dryRun) {
+  const mode = $('dev-pipeline-mode').value
+  setDevOutput('dev-pipeline-output', t('流水线运行中…'))
+  try {
+    const data = await post('/api/pipeline/run', {
+      mode,
+      dryRun: Boolean(dryRun),
+      skipBuild: Boolean($('dev-pipeline-skip-build')?.checked),
+    })
+    const lines = [`ok=${data.ok} ｜ dryRun=${data.dryRun} ｜ mode=${data.mode ?? mode}`]
+    if (data.error) lines.push(`error: ${data.error}`)
+    if (data.reportMarkdown) lines.push(data.reportMarkdown)
+    else if (data.stages) lines.push(JSON.stringify(data.stages, null, 2))
+    setDevOutput('dev-pipeline-output', lines.join('\n'))
+  } catch (error) {
+    setDevOutput('dev-pipeline-output', t('流水线失败: {error}', { error: error.message }))
+  }
+}
+
 /* ---------- boot ---------- */
 
 async function boot() {
@@ -3955,6 +4068,17 @@ async function boot() {
   $('btn-flash-ports').onclick = () => refreshFlashStatus({ resetLog: false })
   $('btn-flash-start').onclick = startFlash
   $('btn-flash-cancel').onclick = cancelFlash
+  $('btn-devtools').onclick = openDevtools
+  $('btn-devtools-close').onclick = closeDevtools
+  $('btn-dev-lint').onclick = devLint
+  $('btn-dev-memory').onclick = devMemory
+  $('btn-dev-timer').onclick = devTimer
+  $('btn-dev-sfr').onclick = devSfr
+  $('btn-dev-pipeline-dry').onclick = () => devPipeline(true)
+  $('btn-dev-pipeline-run').onclick = () => devPipeline(false)
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !$('devtools-modal').classList.contains('hidden')) closeDevtools()
+  })
   if ($('btn-flash-pick-dir')) {
     $('btn-flash-pick-dir').onclick = () => pickUniversalFlasherDir({ fromModal: false })
   }

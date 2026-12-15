@@ -27,6 +27,7 @@
           <button id="btn-build" class="primary">编译 <kbd>F7</kbd></button>
           <button id="btn-rebuild">重编</button>
           <button id="btn-flash" title="通过 stcgal 经串口 ISP 烧录当前工程的 hex（STC 51，需断电上电冷启动握手）">烧录</button>
+          <button id="btn-devtools" title="C51 检查 / 内存映射 / 定时器计算 / SFR 速查 / 编译烧录流水线">工具</button>
         </div>
         <span class="toolbar-divider" aria-hidden="true"></span>
         <span class="spacer"></span>
@@ -648,6 +649,91 @@
           <span class="spacer"></span>
           <button id="btn-settings-save" class="primary">保存全部设置</button>
         </div>
+      </div>
+    </div>
+
+    <div id="devtools-modal" class="modal hidden">
+      <div class="modal-box">
+        <div class="settings-head">
+          <h3>开发工具（C51 检查 / 内存 / 定时器 / SFR / 流水线）</h3>
+          <span class="spacer"></span>
+          <button id="btn-devtools-close">关闭</button>
+        </div>
+
+        <section>
+          <div class="modal-row">
+            <b>C51 静态检查</b>
+            <span class="spacer"></span>
+            <button id="btn-dev-lint" class="primary tiny">检查当前文件</button>
+          </div>
+          <pre id="dev-lint-output" class="status">检查 UART P3 冲突 / EA 无 ISR / 非法寄存器组 / 过大 DATA 数组</pre>
+        </section>
+
+        <section>
+          <div class="modal-row">
+            <b>工程内存映射</b>
+            <span class="spacer"></span>
+            <button id="btn-dev-memory" class="tiny">分析当前工程</button>
+          </div>
+          <pre id="dev-memory-output" class="status">读取编译产出的 .m51 符号表，统计 IRAM/ROM 占用（需先编译工程）</pre>
+        </section>
+
+        <section>
+          <div class="modal-row">
+            <b>定时器 / 波特率重装值计算</b>
+            <span class="spacer"></span>
+            <button id="btn-dev-timer" class="tiny">计算</button>
+          </div>
+          <div class="modal-row">
+            <label class="field"><span>类型</span>
+              <select id="dev-timer-kind">
+                <option value="timer0">Timer0</option>
+                <option value="uart1">UART1</option>
+              </select>
+            </label>
+            <label class="field"><span>晶振 MHz</span><input id="dev-timer-fosc" type="text" value="12" /></label>
+            <label class="field"><span>周期 us</span><input id="dev-timer-period" type="text" value="1000" /></label>
+            <label class="field"><span>模式</span><input id="dev-timer-mode" type="text" value="1" /></label>
+            <label class="field"><span>波特率</span><input id="dev-timer-baud" type="text" value="9600" /></label>
+          </div>
+          <pre id="dev-timer-output" class="status">选择 Timer0(周期/模式) 或 UART1(波特率) 后点「计算」</pre>
+        </section>
+
+        <section>
+          <div class="modal-row">
+            <b>SFR 速查</b>
+            <span class="spacer"></span>
+            <button id="btn-dev-sfr" class="tiny">查询</button>
+          </div>
+          <div class="modal-row">
+            <label class="field"><span>名称 / 地址</span><input id="dev-sfr-q" type="text" placeholder="如 TMOD / 0x89" /></label>
+            <label class="field"><span>器件（可选）</span><input id="dev-sfr-device" type="text" placeholder="如 STC89C52RC" /></label>
+          </div>
+          <pre id="dev-sfr-output" class="status">默认查核心 8051 SFR 表；填器件名会读对应头文件</pre>
+        </section>
+
+        <section>
+          <div class="modal-row">
+            <b>编译 → 校验 → 烧录流水线</b>
+            <span class="spacer"></span>
+            <button id="btn-dev-pipeline-dry" class="tiny">预演（dry-run）</button>
+            <button id="btn-dev-pipeline-run" class="tiny">执行</button>
+          </div>
+          <div class="modal-row">
+            <label class="field"><span>烧录通道</span>
+              <select id="dev-pipeline-mode">
+                <option value="c51">STC 8051 (c51)</option>
+                <option value="stm32-swd">STM32 SWD</option>
+                <option value="stm32-isp">STM32 串口 ISP</option>
+                <option value="esp">ESP32 / ESP8266</option>
+                <option value="wch">沁恒 CH32 / CH5xx</option>
+                <option value="avr">AVR / Arduino</option>
+              </select>
+            </label>
+            <label><input type="checkbox" id="dev-pipeline-skip-build" /> 跳过编译</label>
+          </div>
+          <pre id="dev-pipeline-output" class="status">流水线：检查工程 → 编译 → 校验 hex → 烧录（默认 dry-run 只预演）</pre>
+        </section>
       </div>
     </div>
 
