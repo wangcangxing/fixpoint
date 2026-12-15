@@ -51,7 +51,8 @@ import {
 import { DEFAULT_PRICING, TokenMeter } from '../keil-tokens.mjs'
 import { composeUserContent, pickAutoSkill } from '../keil-skill-inject.mjs'
 import { handleFlashRoute } from './routes/flash-routes.mjs'
-import { installSkill, uninstallSkill } from '../keil-skill-install.mjs'
+import { handleDeviceRoute } from './routes/device-routes.mjs'
+import { handleSkillsRoute } from './routes/skills-routes.mjs'
 import { DEFAULT_DEVICE, c51ProjectXml, parseWorkspace, starterSource, workspaceXml } from '../keil-project.mjs'
 import { createChatHistoryStore } from '../keil-chat-history.mjs'
 import { createSettingsStore } from '../keil-settings-store.mjs'
@@ -1722,6 +1723,8 @@ const POST_ROUTES = new Set([
   '/api/universal-flash/start',
   '/api/universal-flash/cancel',
   '/api/universal-flash/open-gui',
+  '/api/pipeline/run',
+  '/api/project/lint-c51',
 ])
 
 /** API routing. */
@@ -2657,109 +2660,9 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true })
   }
 
-  if (url.pathname === '/api/skills/install') {
-    const body = await readBody(req)
-    const project = body.project || settings.project
-    const info = project ? await readProjectInfo(project).catch(() => undefined) : undefined
-    const projectRoot = info?.projectDir ? await findProjectRoot(info.projectDir) : ''
-    const scope = body.scope === 'project' ? 'project' : 'user'
-    const targetDir =
-      scope === 'project' ? (projectRoot ? join(projectRoot, '.keil-ide', 'skills') : '') : join(homedir(), '.keil-ai', 'skills')
-    if (!targetDir) return sendJson(res, 400, { error: '安装到工程范围需要先选择一个工程' })
-    const result = await installSkill({
-      source: String(body.source ?? '').trim(),
-      targetDir,
-      scope,
-      force: body.force === true,
-      descriptionMaxLength: (settings.skills ?? {}).descriptionMaxLength ?? 500,
-    })
-    return sendJson(res, result.ok ? 200 : result.code ?? 400, result)
-  }
+  if (await handleSkillsRoute({ req, res, url, settings, readBody, sendJson, readProjectInfo, listSkills })) return
 
-  if (url.pathname === '/api/skills/uninstall') {
-    const body = await readBody(req)
-    const project = body.project || settings.project
-    const info = project ? await readProjectInfo(project).catch(() => undefined) : undefined
-    const registry = await listSkills(info?.projectDir, settings.skills)
-    // Only this IDE's own tables: never delete another agent's skill, and never a
-    // bundled one.
-    const roots = registry.roots.filter(
-      (root) => !['bundled', 'project-dsh', 'user-dsh', 'project-agents'].includes(root.source),
-    )
-    const result = await uninstallSkill({ name: body.name, roots })
-    return sendJson(res, result.ok ? 200 : result.code ?? 400, result)
-  }
-
-  if (url.pathname === '/api/skills') {
-    const project = url.searchParams.get('project') || settings.project
-    const info = project ? await readProjectInfo(project).catch(() => undefined) : undefined
-    const registry = await listSkills(info?.projectDir, settings.skills)
-    // Invocation-NEUTRAL summaries: the caller applies the policy at its own
-    // boundary (the UI is the human surface). Bodies are never sent here — they
-    // are read fresh when a skill is actually used.
-    return sendJson(res, 200, {
-      skills: registry.skills.map((skill) => ({
-        name: skill.name,
-        description: skill.description,
-        whenToUse: skill.whenToUse,
-        rank: skill.rank,
-        source: skill.source,
-        path: skill.path,
-        bytes: skill.bytes,
-        invocation: skill.invocation,
-      })),
-      roots: registry.roots,
-      problems: registry.problems,
-      complete: registry.complete,
-    })
-  }
-
-  if (url.pathname === '/api/devices') {
-    const library = await loadDeviceLibrary(run)
-    if (!library.ok) return sendJson(res, 503, { error: library.error })
-    const query = String(url.searchParams.get('q') ?? '').trim().toLowerCase()
-    const vendor = String(url.searchParams.get('vendor') ?? '').trim()
-    const limit = Math.max(0, Math.min(Number(url.searchParams.get('limit') ?? 0) || 0, library.devices.length))
-    let list = library.devices
-    if (vendor) list = list.filter((device) => device.vendor === vendor)
-    if (query) list = list.filter((device) => device.name.toLowerCase().includes(query))
-    // The dropdown only needs identity + memory; descriptions are fetched per
-    // device so the initial payload stays small.
-    const devices = list.map((device) => ({
-      name: device.name,
-      vendor: device.vendor,
-      includeFile: device.includeFile,
-      hasMemory: device.hasMemory,
-      hasRom: device.hasRom,
-      iromSize: device.iromSize,
-      iramSize: device.iramSize,
-    }))
-    return sendJson(res, 200, {
-      ok: true,
-      dbPath: library.dbPath,
-      total: library.devices.length,
-      count: devices.length,
-      vendors: library.vendors,
-      devices: limit ? devices.slice(0, limit) : devices,
-    })
-  }
-
-  if (url.pathname === '/api/device') {
-    const name = String(url.searchParams.get('name') ?? '').trim()
-    if (!name) return sendJson(res, 400, { error: 'name is required' })
-    const library = await loadDeviceLibrary(run)
-    if (!library.ok) return sendJson(res, 503, { error: library.error })
-    const device = library.byName.get(name)
-    if (!device) return sendJson(res, 404, { error: `器件库里没有 ${name}` })
-    let header = null
-    if (url.searchParams.get('header') === '1') {
-      const read = await readDeviceHeader(run, device)
-      header = read.ok
-        ? { ok: true, path: read.path, bytes: read.text.length, sfr: headerSfrNames(read.text) }
-        : { ok: false, path: read.path, error: read.error }
-    }
-    return sendJson(res, 200, { ok: true, device, project: deviceProjectFields(device), header })
-  }
+  if (await handleDeviceRoute({ req, res, url, run, readBody, sendJson })) return
 
   if (url.pathname === '/api/chat/history') {
     if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' })

@@ -10,6 +10,8 @@ jobs:
   checks:
     # 项目只支持 Windows（server.mjs / keil-*.mjs 里有 Windows 路径与 .exe 逻辑）
     runs-on: windows-latest
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
     steps:
       - uses: actions/checkout@v4
 

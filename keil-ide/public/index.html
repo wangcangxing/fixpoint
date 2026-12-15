@@ -178,6 +178,7 @@
         <div class="settings-head">
           <h3>烧录（STC ISP / 多合一）</h3>
           <span id="flash-engine" class="chip dim">引擎: 检查中…</span>
+          <button id="btn-flash-pick-dir-modal" class="tiny" title="手动选择 Universal MCU Flasher 安装文件夹并自动识别模块">📁 选择安装文件夹</button>
           <button id="btn-flash-open-gui" class="tiny" title="启动独立的 Universal MCU Flasher 桌面端">⚡ 打开独立烧录器</button>
           <span class="spacer"></span>
           <button id="btn-flash-close">关闭</button>
@@ -604,6 +605,15 @@
             <span>Python 路径（留空 = 自动发现）</span>
             <input type="text" id="flash-python" placeholder="留空：KEIL_PYTHON → D:\\Python312 → PATH" />
           </label>
+          <label class="field">
+            <span>通用烧录器安装文件夹（Universal MCU Flasher，留空 = 自动探测）</span>
+            <div class="row">
+              <input type="text" id="flash-universal-dir" placeholder="如 D:\program\universal-flasher 或安装目录" />
+              <button type="button" id="btn-flash-pick-dir">选择文件夹…</button>
+              <button type="button" id="btn-flash-detect-dir">识别模块</button>
+            </div>
+          </label>
+          <pre id="flash-universal-modules" class="status">点击「选择文件夹…」或「识别模块」自动检测支持的烧录模式与底层引擎…</pre>
           <p class="hint" data-i18n-html="flash-help">
             烧录引擎是你本机的 <code>stcgal</code>（用 <code>pip install stcgal</code> 安装），本软件<b>不内置、不下载</b>任何烧录器。
             留空会按顺序找 <code>KEIL_PYTHON</code> 环境变量、常见 Python 安装目录、PATH；找到后会在「烧录」弹层显示引擎版本。

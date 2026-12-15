@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -66,4 +67,26 @@ test('discoverUniversalFlasher & dryRun: 仅在同级存在 universal-flasher �
   assert.equal(outcome.dryRun, true);
   assert.equal(outcome.preview?.mode, 'stm32-swd');
   assert.ok(outcome.preview?.args.includes('0x08000000'));
+});
+
+test('discoverUniversalFlasher: 传入打包安装目录也可自动识别模式与 7/7 引擎', async (t) => {
+  const installedDir = 'D:\\program\\universal-flasher\\dist\\Universal-MCU-Flasher-win32-x64';
+  if (!fs.existsSync(installedDir)) {
+    t.skip('CI 或独立环境未包含打包安装目录，跳过实机目录断言');
+    return;
+  }
+  const run = makeNodeRunner();
+  const info = await discoverUniversalFlasher(run, installedDir);
+  assert.equal(info.linked, true);
+  assert.equal(info.layout, 'installed');
+  assert.equal(info.hasExe, true);
+  assert.equal(info.modes.length, 6);
+  assert.equal(info.doctor?.readyCount, 7);
+});
+
+test('discoverUniversalFlasher: 传入无效文件夹时明确返回 linked=false', async () => {
+  const run = makeNodeRunner();
+  const info = await discoverUniversalFlasher(run, 'D:\\program\\not-a-flasher-dir');
+  assert.equal(info.linked, false);
+  assert.equal(info.modes.length, 0);
 });

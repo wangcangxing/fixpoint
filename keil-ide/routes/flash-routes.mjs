@@ -9,6 +9,8 @@ import {
   listUniversalProbes,
   startUniversalFlash,
 } from '../../keil-universal-flasher.mjs';
+import { runBuildFlashPipeline } from '../../keil-pipeline.mjs';
+import { analyzeProjectMemory } from '../../keil-memory-map.mjs';
 
 export async function handleFlashRoute({
   req,
@@ -118,22 +120,25 @@ export async function handleFlashRoute({
     try {
       const outcome = await task.done;
       frame({ done: outcome });
-      res.end();
       return true;
     } finally {
       if (getActiveFlash() === task) setActiveFlash(null);
+      if (!res.writableEnded) res.end();
     }
   }
 
   /* ---------- Universal MCU Flasher bridge (STC/STM32/ESP/WCH/AVR) ---------- */
   if (url.pathname === '/api/universal-flash/status') {
+    const requestedDir = String(url.searchParams.get('dir') ?? '').trim();
+    const overrideDir = requestedDir || (settings.flash?.universalDir ?? '');
     const [bridge, ports, probes] = await Promise.all([
-      discoverUniversalFlasher(run),
+      discoverUniversalFlasher(run, overrideDir),
       listSerialPorts(run),
-      listUniversalProbes(run),
+      listUniversalProbes(run, overrideDir),
     ]);
     sendJson(res, 200, {
       ...bridge,
+      configuredDir: settings.flash?.universalDir ?? '',
       ports,
       probes,
       busy: Boolean(getActiveFlash()),
@@ -143,7 +148,7 @@ export async function handleFlashRoute({
 
   if (url.pathname === '/api/universal-flash/open-gui') {
     try {
-      const result = launchUniversalFlasherGui();
+      const result = launchUniversalFlasherGui(settings.flash?.universalDir ?? '');
       sendJson(res, 200, result);
     } catch (err) {
       sendJson(res, 404, { ok: false, error: err.message });
@@ -195,17 +200,24 @@ export async function handleFlashRoute({
       if (!clientGone && !res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
+    const optNum = (v) => {
+      if (v === undefined || v === null || v === '') return undefined;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : undefined;
+    };
+
     const task = startUniversalFlash({
+      overrideDir: settings.flash?.universalDir ?? '',
       mode,
       filePath,
       port: body.port ? String(body.port).trim() : '',
-      baud: body.baud ? Number(body.baud) : undefined,
+      baud: optNum(body.baud),
       target: body.target ? String(body.target).trim() : undefined,
       address: body.address ? String(body.address).trim() : undefined,
       transport: body.transport ? String(body.transport).trim() : undefined,
       programmer: body.programmer ? String(body.programmer).trim() : undefined,
-      handshake: body.handshake ? Number(body.handshake) : undefined,
-      trim: body.trim ? Number(body.trim) : undefined,
+      handshake: optNum(body.handshake),
+      trim: optNum(body.trim),
       eepromFile: body.eepromFile ? String(body.eepromFile).trim() : undefined,
       probeId: body.probeId ? String(body.probeId).trim() : undefined,
       dryRun: Boolean(body.dryRun),
@@ -218,11 +230,65 @@ export async function handleFlashRoute({
     try {
       const outcome = await task.done;
       frame({ done: { ...outcome, success: Boolean(outcome.ok ?? outcome.success) } });
-      res.end();
       return true;
     } finally {
       if (getActiveFlash() === task) setActiveFlash(null);
+      if (!res.writableEnded) res.end();
     }
+  }
+
+  if (url.pathname === '/api/pipeline/run') {
+    if (getActiveFlash()) {
+      sendJson(res, 409, { error: '已有烧录任务在运行' });
+      return true;
+    }
+    const body = await readBody(req);
+    const mode = String(body.mode ?? '').trim();
+    if (!mode) {
+      sendJson(res, 400, { error: '缺少 mode 参数' });
+      return true;
+    }
+    const optNum = (v) => {
+      if (v === undefined || v === null || v === '') return undefined;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : undefined;
+    };
+    const result = await runBuildFlashPipeline({
+      project: body.project || settings.project || '',
+      filePath: body.filePath ? String(body.filePath).trim() : '',
+      mode,
+      port: body.port ? String(body.port).trim() : '',
+      baud: optNum(body.baud),
+      target: body.target ? String(body.target).trim() : undefined,
+      address: body.address ? String(body.address).trim() : undefined,
+      transport: body.transport ? String(body.transport).trim() : undefined,
+      programmer: body.programmer ? String(body.programmer).trim() : undefined,
+      handshake: optNum(body.handshake),
+      trim: optNum(body.trim),
+      eepromFile: body.eepromFile ? String(body.eepromFile).trim() : undefined,
+      probeId: body.probeId ? String(body.probeId).trim() : undefined,
+      overrideDir: body.overrideDir ? String(body.overrideDir).trim() : (settings.flash?.universalDir ?? ''),
+      dryRun: body.dryRun !== false,
+      skipBuild: Boolean(body.skipBuild),
+      run,
+    });
+    sendJson(res, result.ok ? 200 : 400, result);
+    return true;
+  }
+
+  if (url.pathname === '/api/project/memory') {
+    const project = url.searchParams.get('project') || settings.project || '';
+    if (!project) {
+      sendJson(res, 400, { error: 'no project selected' });
+      return true;
+    }
+    try {
+      const result = await analyzeProjectMemory(project);
+      sendJson(res, result.ok ? 200 : 404, result);
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err.message });
+    }
+    return true;
   }
 
   return false;

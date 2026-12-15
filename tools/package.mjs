@@ -10,7 +10,7 @@
  *
  * Usage: node tools/package.mjs
  */
-import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -34,6 +34,11 @@ const ENGINES = [
   'keil-skill-inject.mjs',
   'keil-flash.mjs',
   'keil-universal-flasher.mjs',
+  'keil-pipeline.mjs',
+  'keil-memory-map.mjs',
+  'keil-sfr-lint.mjs',
+  'keil-sfr-lookup.mjs',
+  'keil-timer-calc.mjs',
   'keil-tokens.mjs',
   'keil-skill-install.mjs',
   'keil-project.mjs',
@@ -61,10 +66,14 @@ if (rewrites === 0) {
 }
 
 // Rewrite `../../keil-x.mjs` → `../keil-x.mjs` inside staged `routes/`.
-const flashRoutesPath = join(stage, 'routes', 'flash-routes.mjs')
-const routesBefore = await readFile(flashRoutesPath, 'utf8')
-const routesAfter = routesBefore.replace(/from '\.\.\/\.\.\/(keil-[\w-]+\.mjs)'/g, "from '../$1'")
-await writeFile(flashRoutesPath, routesAfter, 'utf8')
+const stagedRoutesDir = join(stage, 'routes')
+for (const file of await readdir(stagedRoutesDir)) {
+  if (!file.endsWith('.mjs')) continue
+  const routePath = join(stagedRoutesDir, file)
+  const routesBefore = await readFile(routePath, 'utf8')
+  const routesAfter = routesBefore.replace(/from '\.\.\/\.\.\/(keil-[\w-]+\.mjs)'/g, "from '../$1'")
+  if (routesAfter !== routesBefore) await writeFile(routePath, routesAfter, 'utf8')
+}
 
 // Monaco is served from node_modules at runtime, so only `min` needs to travel.
 const monacoSource = join(appDir, 'node_modules', 'monaco-editor', 'min')

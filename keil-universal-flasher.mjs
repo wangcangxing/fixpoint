@@ -28,13 +28,26 @@ export function resolveUniversalFlasherRoot(overrideDir = '') {
       ].filter(Boolean);
 
   for (const dir of candidates) {
-    const cliPath = path.join(dir, 'src', 'cli', 'flasher-cli.js');
-    if (fs.existsSync(cliPath)) {
+    // 1. 源码工程布局
+    const srcCli = path.join(dir, 'src', 'cli', 'flasher-cli.js');
+    if (fs.existsSync(srcCli)) {
       return {
         root: dir,
-        cliPath,
+        layout: 'source',
+        cliPath: srcCli,
         exePath: path.join(dir, 'dist', 'Universal-MCU-Flasher-win32-x64', 'Universal-MCU-Flasher.exe'),
         launcherCmd: path.join(dir, '启动烧录器.cmd'),
+      };
+    }
+    // 2. 打包后的安装文件夹布局（Universal-MCU-Flasher-win32-x64）
+    const installedCli = path.join(dir, 'resources', 'app', 'src', 'cli', 'flasher-cli.js');
+    if (fs.existsSync(installedCli)) {
+      return {
+        root: dir,
+        layout: 'installed',
+        cliPath: installedCli,
+        exePath: path.join(dir, 'Universal-MCU-Flasher.exe'),
+        launcherCmd: path.join(dir, 'flasher-cli.cmd'),
       };
     }
   }
@@ -88,28 +101,39 @@ export async function discoverUniversalFlasher(run, overrideDir = '', signal) {
     };
   }
 
-  let modes = [];
-  const res = await run([process.execPath, resolved.cliPath, 'list-modes', '--json'], {
-    graceMs: 6000,
-    signal,
-  }).catch(() => undefined);
+  const [modesRes, doctorRes] = await Promise.all([
+    run([process.execPath, resolved.cliPath, 'list-modes', '--json'], { graceMs: 6000, signal }).catch(() => undefined),
+    run([process.execPath, resolved.cliPath, 'doctor', '--json'], { graceMs: 8000, signal }).catch(() => undefined),
+  ]);
 
-  if (res && res.exitCode === 0) {
+  let modes = [];
+  if (modesRes && modesRes.exitCode === 0) {
     try {
-      modes = JSON.parse(res.stdout);
+      modes = JSON.parse(modesRes.stdout);
     } catch {
       modes = [];
+    }
+  }
+
+  let doctor = null;
+  if (doctorRes && doctorRes.exitCode === 0) {
+    try {
+      doctor = JSON.parse(doctorRes.stdout);
+    } catch {
+      doctor = null;
     }
   }
 
   return {
     linked: true,
     root: resolved.root,
+    layout: resolved.layout,
     cliPath: resolved.cliPath,
     hasExe: fs.existsSync(resolved.exePath),
     exePath: fs.existsSync(resolved.exePath) ? resolved.exePath : '',
     hasLauncher: fs.existsSync(resolved.launcherCmd),
     modes,
+    doctor,
   };
 }
 
@@ -206,25 +230,36 @@ export function startUniversalFlash({
 
   let stdoutBuf = '';
   let stderrBuf = '';
+  let stdoutPartial = '';
+  let stderrPartial = '';
+
+  const emitLine = (rawLine) => {
+    const line = rawLine.trim();
+    if (!line) return;
+    const progMatch = /^\[progress\s+(\d+)%\]\s*(.*)$/i.exec(line);
+    if (progMatch) {
+      send({
+        kind: 'progress',
+        percent: Number(progMatch[1]),
+        detail: progMatch[2] || '',
+      });
+    } else {
+      send({ kind: 'log', text: line });
+    }
+  };
 
   const onChunk = (isStderr) => (chunk) => {
     const text = chunk.toString('utf8');
-    if (isStderr) stderrBuf += text;
-    else stdoutBuf += text;
-
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const progMatch = /^\[progress\s+(\d+)%\]\s*(.*)$/i.exec(line);
-      if (progMatch) {
-        send({
-          kind: 'progress',
-          percent: Number(progMatch[1]),
-          detail: progMatch[2] || '',
-        });
-      } else {
-        send({ kind: 'log', text: line });
-      }
+    if (isStderr) {
+      stderrBuf += text;
+      const parts = (stderrPartial + text).split(/\r?\n/);
+      stderrPartial = parts.pop() ?? '';
+      for (const part of parts) emitLine(part);
+    } else {
+      stdoutBuf += text;
+      const parts = (stdoutPartial + text).split(/\r?\n/);
+      stdoutPartial = parts.pop() ?? '';
+      for (const part of parts) emitLine(part);
     }
   };
 
@@ -236,6 +271,14 @@ export function startUniversalFlash({
       resolve({ ok: false, error: err.message });
     });
     child.on('close', (exitCode) => {
+      if (stdoutPartial) {
+        emitLine(stdoutPartial);
+        stdoutPartial = '';
+      }
+      if (stderrPartial) {
+        emitLine(stderrPartial);
+        stderrPartial = '';
+      }
       if (cancelled) {
         resolve({ ok: false, cancelled: true });
         return;
@@ -283,6 +326,7 @@ export function launchUniversalFlasherGui(overrideDir = '') {
       detached: true,
       stdio: 'ignore',
     });
+    child.on('error', () => {});
     child.unref();
     return { ok: true, target: resolved.exePath };
   }
@@ -293,6 +337,7 @@ export function launchUniversalFlasherGui(overrideDir = '') {
       windowsHide: true,
       stdio: 'ignore',
     });
+    child.on('error', () => {});
     child.unref();
     return { ok: true, target: resolved.launcherCmd };
   }

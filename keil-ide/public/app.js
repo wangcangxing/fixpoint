@@ -1132,7 +1132,10 @@ function flashStartUi(running) {
 
 /** GET /api/flash/status → refresh engine chip, COM list and remembered choices. */
 async function refreshFlashStatus({ resetLog = false } = {}) {
-  const data = await api('/api/flash/status').catch((error) => ({ error: error.message }))
+  const [data, uData] = await Promise.all([
+    api('/api/flash/status').catch((error) => ({ error: error.message })),
+    api('/api/universal-flash/status').catch(() => null),
+  ])
   if (data.error) {
     $('flash-engine').textContent = t('引擎: 检查失败')
     $('flash-engine').className = 'chip bad'
@@ -1140,9 +1143,11 @@ async function refreshFlashStatus({ resetLog = false } = {}) {
     return data
   }
   const engine = $('flash-engine')
-  engine.textContent = data.stcgal ? t('引擎: stcgal {version}', { version: data.stcgal }) : t('引擎: 未找到（设置 → 烧录）')
-  engine.className = `chip ${data.stcgal ? 'ok' : 'bad'}`
-  engine.title = [data.python, ...(data.tried ?? [])].filter(Boolean).join('\n')
+  const uReady = uData?.linked ? ` | ${t('通用: {count}模式', { count: uData.modes?.length || 0 })}` : ''
+  engine.textContent = (data.stcgal ? t('引擎: stcgal {version}', { version: data.stcgal }) : t('引擎: 未找到（设置 → 烧录）')) + uReady
+  engine.className = `chip ${data.stcgal || uData?.linked ? 'ok' : 'bad'}`
+  engine.title = [data.python, ...(data.tried ?? []), uData?.root ? `Universal: ${uData.root}` : ''].filter(Boolean).join('\n')
+  if (uData && $('flash-universal-modules')) renderUniversalFlashModules(uData)
   fillSelect($('flash-port'), (data.ports ?? []).map((port) => ({ value: port.port, text: `${port.port} — ${port.name}` })), data.flash?.port)
   fillSelect($('flash-baud'), (data.bauds ?? []).map((baud) => ({ value: baud, text: String(baud) })), data.flash?.baud ?? 115200)
   fillSelect($('flash-protocol'), (data.protocols ?? []).map((protocol) => ({ value: protocol, text: protocol })), data.flash?.protocol ?? 'auto')
@@ -1158,6 +1163,84 @@ async function refreshFlashStatus({ resetLog = false } = {}) {
     $('flash-log').textContent = ''
   }
   return data
+}
+
+function renderUniversalFlashModules(uData) {
+  const box = $('flash-universal-modules')
+  if (!box) return
+  if (!uData || !uData.linked) {
+    box.textContent = t('未识别到有效烧录器：{error}', {
+      error: uData?.error || t('请重新选择包含 flasher-cli.js 或 Universal-MCU-Flasher.exe 的文件夹'),
+    })
+    return
+  }
+  const layoutLabel = uData.layout === 'installed' ? t('独立安装目录') : t('源码工程目录')
+  const lines = [
+    t('目录: {root} ({layout})', { root: uData.root, layout: layoutLabel }),
+    t('独立桌面程序 (EXE): {status}', { status: uData.hasExe ? `✔ ${uData.exePath}` : t('✘ 未打包') }),
+    t('识别烧录通道 ({count} 个): {modes}', {
+      count: uData.modes?.length || 0,
+      modes: (uData.modes || []).map((m) => `${m.mode}[${m.engine}]`).join(' · '),
+    }),
+    t('SWD 硬件探针: {probes}', {
+      probes: uData.probes?.length ? uData.probes.map((p) => p.name).join(', ') : t('未检测到硬件探针'),
+    }),
+  ]
+  if (uData.doctor?.tools?.length) {
+    lines.push(t('底层引擎体检 ({ready}/{total}):', { ready: uData.doctor.readyCount, total: uData.doctor.totalCount }))
+    for (const tool of uData.doctor.tools) {
+      lines.push(`  ${tool.ok ? '✔' : '✘'} ${tool.name}: ${tool.detail}`)
+    }
+  }
+  box.textContent = lines.join('\n')
+}
+
+async function detectUniversalFlasherModules(dir = '', { fromModal = false } = {}) {
+  const targetDir = (dir || $('flash-universal-dir')?.value || '').trim()
+  const qs = targetDir ? `?dir=${encodeURIComponent(targetDir)}` : ''
+  const uData = await api(`/api/universal-flash/status${qs}`).catch((err) => ({ linked: false, error: err.message }))
+  renderUniversalFlashModules(uData)
+  if (fromModal) {
+    if (uData.linked) {
+      flashLog(t('✔ 已识别烧录器目录 ({layout}): {root}', {
+        layout: uData.layout === 'installed' ? t('独立安装版') : t('源码版'),
+        root: uData.root,
+      }))
+      flashLog(`  ${t('支持通道 ({count}): {modes}', {
+        count: uData.modes?.length || 0,
+        modes: (uData.modes || []).map((m) => m.mode).join(', '),
+      })}`)
+      if (uData.doctor) {
+        flashLog(`  ${t('底层引擎就绪: {ready}/{total}', {
+          ready: uData.doctor.readyCount,
+          total: uData.doctor.totalCount,
+        })}`)
+      }
+    } else {
+      flashLog(t('✘ 目录识别失败: {error}', { error: uData.error || t('未找到有效烧录器模块') }))
+    }
+    await refreshFlashStatus({ resetLog: false })
+  }
+  return uData
+}
+
+async function pickUniversalFlasherDir({ fromModal = false } = {}) {
+  const result = await post('/api/pick-folder', {
+    title: t('选择 Universal MCU Flasher 安装文件夹'),
+    defaultPath: $('flash-universal-dir')?.value?.trim() || state.settings.flash?.universalDir || '',
+  }).catch((err) => ({ ok: false, error: err.message }))
+
+  if (!result?.ok || !result.path) return
+  const chosen = result.path.trim()
+  if ($('flash-universal-dir')) $('flash-universal-dir').value = chosen
+  const saved = await post('/api/settings', {
+    flash: {
+      ...(state.settings.flash || {}),
+      universalDir: chosen,
+    },
+  }).catch(() => null)
+  if (saved) state.settings = { ...state.settings, ...saved }
+  await detectUniversalFlasherModules(chosen, { fromModal })
 }
 
 async function openFlash() {
@@ -2205,6 +2288,7 @@ async function openSettings() {
 
   // --- 烧录（STC ISP）---
   $('flash-python').value = settings.flash?.python ?? ''
+  if ($('flash-universal-dir')) $('flash-universal-dir').value = settings.flash?.universalDir ?? ''
 
   // --- 预设提示词（外挂文件，可在界面里改）---
   const prompts = settings.prompts ?? {}
@@ -2301,6 +2385,7 @@ function formSettingsPatch() {
     // remembered by the server after each flash and shown in the dialog.
     flash: {
       python: $('flash-python').value.trim(),
+      universalDir: $('flash-universal-dir')?.value?.trim() ?? '',
     },
     prompts: {
       file: $('prompts-file').value.trim(),
@@ -3864,6 +3949,31 @@ async function workspaceRemove(project) {
 async function boot() {
   // Apply the stored pane widths BEFORE Monaco measures its container.
   initPanes()
+  // Bind STC ISP flash dialog handlers synchronously before async boot fetches so UI tests/clicks never race.
+  $('btn-flash').onclick = openFlash
+  $('btn-flash-close').onclick = closeFlash
+  $('btn-flash-ports').onclick = () => refreshFlashStatus({ resetLog: false })
+  $('btn-flash-start').onclick = startFlash
+  $('btn-flash-cancel').onclick = cancelFlash
+  if ($('btn-flash-pick-dir')) {
+    $('btn-flash-pick-dir').onclick = () => pickUniversalFlasherDir({ fromModal: false })
+  }
+  if ($('btn-flash-detect-dir')) {
+    $('btn-flash-detect-dir').onclick = () => detectUniversalFlasherModules('', { fromModal: false })
+  }
+  if ($('btn-flash-pick-dir-modal')) {
+    $('btn-flash-pick-dir-modal').onclick = () => pickUniversalFlasherDir({ fromModal: true })
+  }
+  if ($('btn-flash-open-gui')) {
+    $('btn-flash-open-gui').onclick = async () => {
+      const res = await post('/api/universal-flash/open-gui').catch((err) => ({ ok: false, error: err.message }))
+      if (res?.ok) flashLog(t('已启动独立烧录器: {target}', { target: res.target }))
+      else flashLog(t('启动独立烧录器失败: {error}', { error: res?.error || t('未知错误') }))
+    }
+  }
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !$('flash-modal').classList.contains('hidden')) closeFlash()
+  })
   const settings = await api('/api/settings')
   state.settings = settings
   state.ai = settings.ai
@@ -4069,22 +4179,6 @@ async function boot() {
   }
   $('btn-settings-save').onclick = saveSettings
   $('btn-settings-close').onclick = () => $('settings').classList.add('hidden')
-  // STC ISP flash dialog — the single explicit entry point to hardware writes.
-  $('btn-flash').onclick = openFlash
-  $('btn-flash-close').onclick = closeFlash
-  $('btn-flash-ports').onclick = () => refreshFlashStatus({ resetLog: false })
-  $('btn-flash-start').onclick = startFlash
-  $('btn-flash-cancel').onclick = cancelFlash
-  if ($('btn-flash-open-gui')) {
-    $('btn-flash-open-gui').onclick = async () => {
-      const res = await post('/api/universal-flash/open-gui').catch((err) => ({ ok: false, error: err.message }))
-      if (res?.ok) flashLog(`已启动独立烧录器: ${res.target}`)
-      else flashLog(`启动独立烧录器失败: ${res?.error || '未知错误'}`)
-    }
-  }
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !$('flash-modal').classList.contains('hidden')) closeFlash()
-  })
   $('btn-ai-test').onclick = testAi
   $('btn-ai-clear').onclick = clearAiKey
   // Multi-model list: switch between entries, add a new one, delete the current one.
