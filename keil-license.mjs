@@ -72,7 +72,7 @@ export function signLicense(payload, privateKeyPem) {
 }
 
 /** Verify an offline license token against Ed25519 public key, machineId & expiry. */
-export function verifyLicense(token, { machineId = '', publicKeyPem = PUBLIC_KEY_PEM, now = Date.now() } = {}) {
+export function verifyLicense(token, { machineId = '', publicKeyPem = process.env.FIXPOINT_LICENSE_PUBKEY || PUBLIC_KEY_PEM, now = Date.now() } = {}) {
   const raw = String(token ?? '').trim()
   if (!raw) return { valid: false, status: 'unlicensed', error: '' }
 

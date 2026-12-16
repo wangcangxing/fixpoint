@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -68,10 +68,19 @@ test('HTTP /api/license activate and clear round-trip with real server', async (
   const tmp = mkdtempSync(join(tmpdir(), 'fp-lic-test-'))
   const settingsPath = join(tmp, 'settings.json')
   const licPath = join(tmp, 'license.lic')
-  const privKey = readFileSync(join(rootDir, '.license-private.pem'), 'utf8')
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  })
   const srv = spawn('node', [join(ideDir, 'server.mjs')], {
     cwd: ideDir,
-    env: { ...process.env, KEIL_IDE_PORT: String(freePort), KEIL_IDE_SETTINGS: settingsPath, KEIL_IDE_LICENSE: licPath },
+    env: {
+      ...process.env,
+      KEIL_IDE_PORT: String(freePort),
+      KEIL_IDE_SETTINGS: settingsPath,
+      KEIL_IDE_LICENSE: licPath,
+      FIXPOINT_LICENSE_PUBKEY: publicKey,
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
 
@@ -99,7 +108,7 @@ test('HTTP /api/license activate and clear round-trip with real server', async (
     })
     assert.equal(bad.status, 400)
 
-    const token = signLicense({ machineId: initial.currentMachineId, licensee: 'TestCorp', plan: 'commercial' }, privKey)
+    const token = signLicense({ machineId: initial.currentMachineId, licensee: 'TestCorp', plan: 'commercial' }, privateKey)
     const good = await (await fetch(`${base}/api/license/activate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
