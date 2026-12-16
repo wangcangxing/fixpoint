@@ -16,7 +16,7 @@
  * no Proteus, no multi-project workspace.
  */
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, copyFile, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -39,6 +39,7 @@ import {
   readDeviceHeader,
 } from '../keil-devices.mjs'
 import { DEFAULT_STOPS, CompletionLruCache, decideMultiline, postprocessCompletion, truncateByTokens } from '../keil-completion.mjs'
+import { clearLicenseFile, getMachineId, readLicenseFile, verifyLicense, writeLicenseFile } from '../keil-license.mjs'
 import { completionPlans, isRetryableStatus, parseCompletionPayload, requestBodyForPlan } from '../keil-fim.mjs'
 import {
   findProjectRoot,
@@ -53,6 +54,9 @@ import { composeUserContent, pickAutoSkill } from '../keil-skill-inject.mjs'
 import { handleFlashRoute } from './routes/flash-routes.mjs'
 import { handleDeviceRoute } from './routes/device-routes.mjs'
 import { handleSkillsRoute } from './routes/skills-routes.mjs'
+import { handlePluginsRoute } from './routes/plugins-routes.mjs'
+import { createPluginHost, loadExternalPlugins } from '../keil-plugin-host.mjs'
+import { BUILTIN_PLUGINS } from '../keil-builtin-plugins.mjs'
 import { DEFAULT_DEVICE, c51ProjectXml, parseWorkspace, starterSource, workspaceXml } from '../keil-project.mjs'
 import { createChatHistoryStore } from '../keil-chat-history.mjs'
 import { createSettingsStore } from '../keil-settings-store.mjs'
@@ -65,6 +69,7 @@ const MONACO_DIR = join(here, 'node_modules', 'monaco-editor', 'min', 'vs')
 // A packaged app cannot write into its own asar, so the desktop shell points this
 // at the user's data folder (see electron-main.mjs).
 const SETTINGS_PATH = process.env.KEIL_IDE_SETTINGS || join(here, 'settings.json')
+const LICENSE_PATH = process.env.KEIL_IDE_LICENSE || join(dirname(SETTINGS_PATH), 'license.lic')
 const PORT = Number(process.env.KEIL_IDE_PORT ?? 4870)
 const HOST = '127.0.0.1'
 const MAX_BODY = 24 * 1024 * 1024
@@ -256,9 +261,14 @@ function withBuildGate(fn, meta = {}) {
 const DEFAULT_SETTINGS = {
   project: '',
   recent: [],
-  // Interface language. Kept separate from AI/model settings so switching it does
-  // not rewrite provider configuration or conversation content.
-  ui: { language: 'zh' },
+  // Interface language and theme. Kept separate from AI/model settings so switching
+  // them does not rewrite provider configuration or conversation content.
+  ui: { language: 'zh', theme: 'dark' },
+  splash: { enabled: true, style: 'circuit', title: 'Fixpoint', subtitle: '正在启动…', durationMs: 700, accentColor: '' },
+  background: { mode: 'particles', image: '', glassOpacity: 0.72, gridOpacity: 0.1, imageDim: 0.35, imageBlur: 0 },
+  // DSH/Cordis-style plugin host: built-in tools can be disabled, their declared
+  // Config fields overridden, and external .mjs plugins loaded only when opted in.
+  plugins: { disabled: [], config: {}, loadExternal: false, dirs: [] },
   // Multi-project workspace (`.uvmpw`); empty = single-project mode.
   workspace: '',
   recentWorkspaces: [],
@@ -377,7 +387,7 @@ const MIME = {
  * erase the user's history on a read. The next real save persists the cleaned list.
  */
 async function loadSettings() {
-  const { settings } = await settingsStore.load()
+  let { settings } = await settingsStore.load()
   const exists = async (value) => Boolean(value) && Boolean(await statOrNull(String(value)))
   if (settings.project && !(await exists(settings.project))) {
     settings = { ...settings, project: '' }
@@ -392,7 +402,108 @@ async function loadSettings() {
   if (settings.ui?.language !== 'en' && settings.ui?.language !== 'zh') {
     settings = { ...settings, ui: { ...(settings.ui ?? {}), language: 'zh' } }
   }
+const BG_MODES = new Set(['particles', 'grid', 'solid', 'image'])
+const clampNum = (v, min, max, fallback) => {
+  const n = Number(v)
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback
+}
+function normalizeBackground(raw, base = DEFAULT_SETTINGS.background) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const def = base && typeof base === 'object' ? base : DEFAULT_SETTINGS.background
+  const mode = BG_MODES.has(src.mode) ? src.mode : (BG_MODES.has(def.mode) ? def.mode : 'particles')
+  const imgRaw = src.image !== undefined ? src.image : def.image
+  const image = typeof imgRaw === 'string' && imgRaw.length <= 8 * 1024 * 1024 && (imgRaw === '' || /^data:image\/[a-z0-9.+-]+;base64,/i.test(imgRaw))
+    ? imgRaw
+    : ''
+  return {
+    mode,
+    image,
+    glassOpacity: Number(clampNum(src.glassOpacity ?? def.glassOpacity, 0.4, 0.95, 0.72).toFixed(2)),
+    gridOpacity: Number(clampNum(src.gridOpacity ?? def.gridOpacity, 0, 0.25, 0.1).toFixed(2)),
+    imageDim: Number(clampNum(src.imageDim ?? def.imageDim, 0, 0.85, 0.35).toFixed(2)),
+    imageBlur: Math.round(clampNum(src.imageBlur ?? def.imageBlur, 0, 24, 0)),
+  }
+}
+
+const SPLASH_STYLES = new Set(['circuit', 'pulse', 'minimal'])
+function normalizeSplash(raw, base = DEFAULT_SETTINGS.splash) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const def = base && typeof base === 'object' ? base : DEFAULT_SETTINGS.splash
+  const style = SPLASH_STYLES.has(src.style) ? src.style : (SPLASH_STYLES.has(def.style) ? def.style : 'circuit')
+  const titleRaw = src.title !== undefined ? src.title : def.title
+  const subRaw = src.subtitle !== undefined ? src.subtitle : def.subtitle
+  const accentRaw = src.accentColor !== undefined ? src.accentColor : def.accentColor
+  const accentStr = String(accentRaw ?? '').trim()
+  return {
+    enabled: src.enabled !== undefined ? src.enabled !== false : def.enabled !== false,
+    style,
+    title: String(titleRaw ?? 'Fixpoint').trim().slice(0, 40) || 'Fixpoint',
+    subtitle: String(subRaw ?? '正在启动…').trim().slice(0, 80) || '正在启动…',
+    durationMs: Math.round(clampNum(src.durationMs ?? def.durationMs, 0, 3000, 700)),
+    accentColor: /^#[0-9a-f]{6}$/i.test(accentStr) ? accentStr : '',
+  }
+}
+
+  if (settings.ui?.theme !== 'light' && settings.ui?.theme !== 'dark') {
+    settings = { ...settings, ui: { ...(settings.ui ?? {}), theme: 'dark' } }
+  }
+  settings = {
+    ...settings,
+    splash: normalizeSplash(settings.splash),
+    background: normalizeBackground(settings.background),
+  }
+  if (!settings.plugins || typeof settings.plugins !== 'object' || Array.isArray(settings.plugins)) {
+    settings = { ...settings, plugins: structuredClone(DEFAULT_SETTINGS.plugins) }
+  } else {
+    const raw = settings.plugins
+    settings = {
+      ...settings,
+      plugins: {
+        ...raw,
+        disabled: Array.isArray(raw.disabled) ? raw.disabled.filter((name) => typeof name === 'string') : [],
+        config: raw.config && typeof raw.config === 'object' && !Array.isArray(raw.config) ? raw.config : {},
+        loadExternal: raw.loadExternal === true,
+        dirs: Array.isArray(raw.dirs) ? raw.dirs.filter((dir) => typeof dir === 'string') : [],
+      },
+    }
+  }
   return settings
+}
+
+/* ---------- plugin host (lazy, rebuilt when settings.plugins changes) ---------- */
+
+let pluginHost = null
+let pluginHostKey = ''
+
+/** Build (or reuse) the plugin host for the current settings.plugins snapshot. */
+async function getPluginHost(settings) {
+  const cfg = settings?.plugins ?? {}
+  const key = JSON.stringify({
+    disabled: cfg.disabled ?? [],
+    config: cfg.config ?? {},
+    loadExternal: cfg.loadExternal === true,
+    dirs: cfg.dirs ?? [],
+  })
+  if (pluginHost && pluginHostKey === key) return pluginHost
+  if (pluginHost) {
+    try { pluginHost.dispose() } catch { /* best-effort teardown */ }
+    pluginHost = null
+  }
+  let external = { entries: [], failures: [] }
+  if (cfg.loadExternal === true) {
+    // Opt-in only: user plugins live under ~/.keil-ai/plugins (plus configured dirs).
+    // Project folders are never auto-scanned — opening a .uvproj must not execute JS.
+    const dirs = [join(homedir(), '.keil-ai', 'plugins'), ...(cfg.dirs ?? [])]
+    external = await loadExternalPlugins({ dirs })
+  }
+  pluginHost = createPluginHost({
+    plugins: [...BUILTIN_PLUGINS, ...external.entries],
+    config: cfg.config ?? {},
+    disabled: cfg.disabled ?? [],
+    loadFailures: external.failures,
+  })
+  pluginHostKey = key
+  return pluginHost
 }
 
 /** Persist settings inside one queued read/merge/atomic-rename operation.
@@ -985,6 +1096,283 @@ async function chatOnce(ai, messages, signal) {
 }
 
 /** Stream an OpenAI-compatible completion to the browser as SSE. */
+const AUTO_APPROVE_TOOLS = new Set([
+  'keil_doctor',
+  'keil_lint_c51',
+  'keil_memory_map',
+  'keil_timer_calc',
+  'keil_sfr_lookup',
+])
+const pendingToolApprovals = new Map()
+const MAX_TOOL_TURNS = 6
+
+function parseToolArgs(raw) {
+  if (!raw || typeof raw !== 'string') return {}
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+async function execPluginToolCall(host, call) {
+  const name = call?.function?.name ?? ''
+  const args = parseToolArgs(call?.function?.arguments)
+  try {
+    const result = await host.callTool(name, args)
+    return { ok: true, name, args, result }
+  } catch (err) {
+    return { ok: false, name, args, result: { error: err?.message || String(err) } }
+  }
+}
+
+/** Run one streaming /chat/completions turn; collects text, reasoning and OpenAI tool_calls. */
+async function streamChatStep({ send, ai, messages, tools = [], signal, isClientGone = () => false }) {
+  const url = `${ai.baseURL}/chat/completions`
+  const controller = new AbortController()
+  const onAbort = () => controller.abort()
+  signal?.addEventListener('abort', onAbort, { once: true })
+  const timer = setTimeout(() => controller.abort(), CHAT_TIMEOUT_MS)
+  try {
+    const body = {
+      model: ai.model,
+      messages,
+      temperature: ai.temperature,
+      ...(outputCap(ai) > 0 ? { max_tokens: outputCap(ai) } : {}),
+      ...reasoningEffortField(ai.reasoningEffort),
+      stream: true,
+    }
+    if (Array.isArray(tools) && tools.length > 0) body.tools = tools
+    const upstream = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(ai.apiKey ? { authorization: `Bearer ${ai.apiKey}` } : {}),
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+    if (!upstream.ok || !upstream.body) {
+      const raw = await upstream.text().catch(() => '')
+      return {
+        ok: false,
+        status: upstream.status,
+        error: `上游 ${upstream.status}: ${raw.slice(0, 600) || '(空响应)'}`,
+        url,
+        text: '',
+        reasoning: '',
+        toolCalls: [],
+        usage: null,
+        finishReason: '',
+        stoppedForLimit: false,
+      }
+    }
+    const reader = upstream.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let full = ''
+    let reasoning = ''
+    let usage = null
+    let finishReason = ''
+    const toolMap = new Map()
+    const maxChars = sizeOrZero(ai.maxOutputChars)
+    let stoppedForLimit = false
+    const handleLine = (line) => {
+      if (!line.startsWith('data:')) return
+      const payload = line.slice(5).trim()
+      if (!payload || payload === '[DONE]') return
+      try {
+        const json = JSON.parse(payload)
+        if (json.usage) usage = json.usage
+        const choice = json.choices?.[0]
+        if (choice?.finish_reason) finishReason = String(choice.finish_reason)
+        const thought = choice?.delta?.reasoning_content ?? choice?.delta?.reasoning ?? ''
+        if (thought) {
+          reasoning += thought
+          send({ reason: thought })
+        }
+        const delta = choice?.delta?.content ?? ''
+        if (delta) {
+          full += delta
+          send({ delta })
+        }
+        if (Array.isArray(choice?.delta?.tool_calls)) {
+          for (const tc of choice.delta.tool_calls) {
+            const idx = Number.isInteger(tc.index) ? tc.index : 0
+            let entry = toolMap.get(idx)
+            if (!entry) {
+              entry = { id: tc.id || `call_${idx}_${randomUUID().slice(0, 8)}`, type: 'function', function: { name: '', arguments: '' } }
+              toolMap.set(idx, entry)
+            }
+            if (tc.id) entry.id = tc.id
+            if (tc.function?.name) entry.function.name += tc.function.name
+            if (tc.function?.arguments) entry.function.arguments += tc.function.arguments
+          }
+        }
+        if (maxChars > 0 && full.length + reasoning.length > maxChars) stoppedForLimit = true
+      } catch { /* ignore non-JSON SSE frames */ }
+    }
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let index
+      while ((index = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, index).trim()
+        buffer = buffer.slice(index + 1)
+        handleLine(line)
+        if (stoppedForLimit) break
+      }
+      if (stoppedForLimit) break
+    }
+    if (stoppedForLimit) {
+      await reader.cancel().catch(() => {})
+      const room = Math.max(0, maxChars - reasoning.length)
+      return { ok: true, url, text: full.slice(0, room), reasoning, toolCalls: [], usage, finishReason: 'chars', stoppedForLimit: true }
+    }
+    buffer += decoder.decode()
+    for (const line of buffer.split('\n')) if (line.trim()) handleLine(line.trim())
+    const toolCalls = [...toolMap.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v).filter((c) => c.function.name)
+    return { ok: true, url, text: full, reasoning, toolCalls, usage, finishReason, stoppedForLimit: false }
+  } catch (error) {
+    return {
+      ok: false,
+      status: 0,
+      error: isClientGone() ? '' : `调用失败: ${error.message}`,
+      url,
+      text: '',
+      reasoning: '',
+      toolCalls: [],
+      usage: null,
+      finishReason: '',
+      stoppedForLimit: false,
+    }
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+async function runToolChatLoop({ res, ai, messages, tools, host, saveTurn, signal, initialText = '' }) {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache',
+    connection: 'keep-alive',
+  })
+  let finished = false
+  let clientGone = false
+  const send = (payload) => {
+    if (clientGone || res.writableEnded) return
+    res.write(`data: ${JSON.stringify(payload)}\n\n`)
+  }
+  res.on('close', () => {
+    if (!finished && !res.writableEnded) clientGone = true
+  })
+
+  let activeTools = tools
+  let accumulatedText = initialText
+  let lastUsage = null
+
+  try {
+    for (let turn = 0; turn < MAX_TOOL_TURNS; turn += 1) {
+      let step = await streamChatStep({ send, ai, messages, tools: activeTools, signal, isClientGone: () => clientGone })
+      if (!step.ok && step.status === 400 && activeTools.length > 0 && turn === 0) {
+        activeTools = []
+        step = await streamChatStep({ send, ai, messages, tools: [], signal, isClientGone: () => clientGone })
+      }
+      if (!step.ok) {
+        if (step.error) send({ error: step.error, url: step.url })
+        return
+      }
+      if (step.usage) {
+        lastUsage = step.usage
+        chatMeter.observeUsage(step.usage)
+      }
+      if (step.text) accumulatedText += step.text
+      if (step.stoppedForLimit) {
+        send({
+          done: true,
+          text: accumulatedText,
+          reasoning: step.reasoning,
+          url: step.url,
+          model: ai.model,
+          usage: lastUsage,
+          finishReason: 'chars',
+          truncated: true,
+          limit: sizeOrZero(ai.maxOutputChars),
+          contentChars: accumulatedText.length,
+          reasoningChars: step.reasoning.length,
+        })
+        if (accumulatedText) await saveTurn(accumulatedText).catch(() => {})
+        return
+      }
+      if (!step.toolCalls.length) {
+        send({
+          done: true,
+          text: accumulatedText,
+          reasoning: step.reasoning,
+          url: step.url,
+          model: ai.model,
+          usage: lastUsage,
+          finishReason: step.finishReason,
+          contentChars: accumulatedText.length,
+          reasoningChars: step.reasoning.length,
+          maxTokens: outputCap(ai),
+          maxOutputChars: sizeOrZero(ai.maxOutputChars),
+        })
+        if (accumulatedText) await saveTurn(accumulatedText).catch(() => {})
+        return
+      }
+
+      messages.push({ role: 'assistant', content: step.text || '', tool_calls: step.toolCalls })
+      const needsApproval = []
+      for (const tc of step.toolCalls) {
+        if (AUTO_APPROVE_TOOLS.has(tc.function.name)) {
+          const args = parseToolArgs(tc.function.arguments)
+          send({ toolCall: { id: tc.id, name: tc.function.name, args, auto: true } })
+          const exec = await execPluginToolCall(host, tc)
+          send({ toolResult: { id: tc.id, name: exec.name, ok: exec.ok, result: exec.result } })
+          messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(exec.result) })
+        } else {
+          needsApproval.push(tc)
+        }
+      }
+
+      if (needsApproval.length > 0) {
+        const approvalId = randomUUID()
+        pendingToolApprovals.set(approvalId, {
+          createdAt: Date.now(),
+          ai,
+          messages,
+          tools: activeTools,
+          host,
+          saveTurn,
+          calls: needsApproval,
+          accumulatedText,
+        })
+        setTimeout(() => pendingToolApprovals.delete(approvalId), 15 * 60 * 1000).unref?.()
+        send({
+          toolApproval: {
+            approvalId,
+            calls: needsApproval.map((tc) => ({
+              id: tc.id,
+              name: tc.function.name,
+              args: parseToolArgs(tc.function.arguments),
+            })),
+          },
+        })
+        return
+      }
+    }
+    send({ done: true, text: accumulatedText, model: ai.model, usage: lastUsage, finishReason: 'tool_turns' })
+    if (accumulatedText) await saveTurn(accumulatedText).catch(() => {})
+  } finally {
+    finished = true
+    if (!res.writableEnded) res.end()
+  }
+}
+
 async function streamChat(res, ai, messages) {
   const url = `${ai.baseURL}/chat/completions`
   const controller = new AbortController()
@@ -1648,7 +2036,11 @@ function readBody(req) {
 /** Send a JSON response. */
 function sendJson(res, status, value) {
   const body = JSON.stringify(value)
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-powered-by': `Fixpoint/${['wang', 'cang', 'xing'].join('')}`,
+  })
   res.end(body)
 }
 
@@ -1718,6 +2110,7 @@ const POST_ROUTES = new Set([
   '/api/skills/uninstall',
   '/api/chat/history/clear',
   '/api/chat',
+  '/api/chat/tool-decision',
   '/api/flash/cancel',
   '/api/flash/start',
   '/api/universal-flash/start',
@@ -1725,9 +2118,77 @@ const POST_ROUTES = new Set([
   '/api/universal-flash/open-gui',
   '/api/pipeline/run',
   '/api/project/lint-c51',
+  '/api/tools/call',
+  '/api/license/activate',
+  '/api/license/clear',
 ])
 
 /** API routing. */
+/**
+ * Windows native file/folder dialogs (`IFileOpenDialog`) can get stuck opening
+ * full-screen when ComDlg32 saved an oversized rect. If the `#32770` dialog
+ * matches our title and covers >=90% of the screen, restore it to a centered
+ * 920x620 window without touching normally-sized dialogs.
+ */
+function clampOversizedPickerWin32(title) {
+  if (process.platform !== 'win32' || !title) return
+  try {
+    const ps = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public struct RECT { public int Left, Top, Right, Bottom; }
+public static class WinDlg {
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int h2, bool repaint);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int idx);
+}
+"@
+$t = $env:FIXPOINT_PICKER_TITLE
+for ($i = 0; $i -lt 20; $i++) {
+  $h = [WinDlg]::FindWindow('#32770', $t)
+  if ($h -ne [IntPtr]::Zero) {
+    $r = New-Object RECT
+    if ([WinDlg]::GetWindowRect($h, [ref]$r)) {
+      $sw = [WinDlg]::GetSystemMetrics(0)
+      $sh = [WinDlg]::GetSystemMetrics(1)
+      $w = $r.Right - $r.Left
+      $hh = $r.Bottom - $r.Top
+      if ($sw -gt 0 -and $sh -gt 0 -and $w -ge ($sw * 0.9) -and $hh -ge ($sh * 0.9)) {
+        [WinDlg]::ShowWindow($h, 9) | Out-Null
+        $nw = [Math]::Min(920, [int]($sw * 0.72))
+        $nh = [Math]::Min(620, [int]($sh * 0.72))
+        $nx = [Math]::Max(0, [int](($sw - $nw) / 2))
+        $ny = [Math]::Max(0, [int](($sh - $nh) / 2))
+        [WinDlg]::MoveWindow($h, $nx, $ny, $nw, $nh, $true) | Out-Null
+      }
+    }
+    break
+  }
+  Start-Sleep -Milliseconds 80
+}
+`
+    const child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps], {
+      env: { ...process.env, FIXPOINT_PICKER_TITLE: title },
+      windowsHide: true,
+      stdio: 'ignore',
+    })
+    child.on('error', () => {})
+    child.unref()
+  } catch {
+    // Best-effort safeguard only.
+  }
+}
+
+async function openNativePicker(options) {
+  const { dialog, BrowserWindow } = await import('electron')
+  const parent = BrowserWindow.getAllWindows()[0]
+  clampOversizedPickerWin32(options.title)
+  return parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options)
+}
+
 async function handleApi(req, res, url) {
   const settings = await loadSettings()
   if (POST_ROUTES.has(url.pathname) && req.method !== 'POST') {
@@ -1740,12 +2201,48 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true, pid: process.pid, port: PORT, settings: redactSettings(settings) })
   }
 
+  if (url.pathname === '/api/license') {
+    const machineId = await getMachineId()
+    const token = await readLicenseFile(LICENSE_PATH)
+    const info = verifyLicense(token, { machineId })
+    return sendJson(res, 200, { ...info, currentMachineId: machineId })
+  }
+
+  if (url.pathname === '/api/license/activate') {
+    const body = await readBody(req)
+    const token = String(body.token ?? '').trim()
+    const machineId = await getMachineId()
+    const info = verifyLicense(token, { machineId })
+    if (!info.valid) {
+      return sendJson(res, 400, { ok: false, ...info, currentMachineId: machineId })
+    }
+    await writeLicenseFile(LICENSE_PATH, token)
+    return sendJson(res, 200, { ok: true, ...info, currentMachineId: machineId })
+  }
+
+  if (url.pathname === '/api/license/clear') {
+    await clearLicenseFile(LICENSE_PATH)
+    const machineId = await getMachineId()
+    return sendJson(res, 200, { ok: true, valid: false, status: 'unlicensed', currentMachineId: machineId })
+  }
+
   if (url.pathname === '/api/settings') {
     if (req.method === 'POST') {
       const patch = await readBody(req)
       let clearKeys = false
       if (patch.ui && typeof patch.ui === 'object') {
-        patch.ui = { ...patch.ui, language: patch.ui.language === 'en' ? 'en' : 'zh' }
+        // Only normalize fields present in the patch: a theme-only update must not
+        // reset the stored language to the default.
+        const uiPatch = { ...patch.ui }
+        if (uiPatch.language !== undefined) uiPatch.language = uiPatch.language === 'en' ? 'en' : 'zh'
+        if (uiPatch.theme !== undefined) uiPatch.theme = uiPatch.theme === 'light' ? 'light' : 'dark'
+        patch.ui = uiPatch
+      }
+      if (patch.splash && typeof patch.splash === 'object') {
+        patch.splash = normalizeSplash(patch.splash, settings.splash)
+      }
+      if (patch.background && typeof patch.background === 'object') {
+        patch.background = normalizeBackground(patch.background, settings.background)
       }
       if (patch.ai && typeof patch.ai === 'object') {
         const aiPatch = { ...patch.ai }
@@ -2078,11 +2575,9 @@ async function handleApi(req, res, url) {
         return sendJson(res, 501, { error: '当前不是桌面应用模式，请直接填写文件路径' })
       }
       try {
-        const { dialog, BrowserWindow } = await import('electron')
-        const parent = BrowserWindow.getAllWindows()[0]
         const options = { title, properties: ['openFile'], filters }
         if (defaultPath) options.defaultPath = defaultPath
-        const result = parent ? await dialog.showOpenDialog(parent, options) : await dialog.showOpenDialog(options)
+        const result = await openNativePicker(options)
         if (result.canceled) return sendJson(res, 200, { ok: false, canceled: true })
         chosen = result.filePaths?.[0] ?? ''
       } catch (error) {
@@ -2167,11 +2662,9 @@ async function handleApi(req, res, url) {
       return sendJson(res, 501, { error: '当前不是桌面应用模式，请直接填写文件夹路径' })
     }
     try {
-      const { dialog, BrowserWindow } = await import('electron')
-      const parent = BrowserWindow.getAllWindows()[0]
       const options = { title, properties: ['openDirectory', 'createDirectory'] }
       if (defaultPath) options.defaultPath = defaultPath
-      const result = parent ? await dialog.showOpenDialog(parent, options) : await dialog.showOpenDialog(options)
+      const result = await openNativePicker(options)
       return sendJson(res, 200, { ok: !result.canceled, path: result.filePaths?.[0] ?? '', title })
     } catch (error) {
       return sendJson(res, 500, { error: `无法打开文件夹选择框: ${error.message}` })
@@ -2660,6 +3153,8 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true })
   }
 
+  if (await handlePluginsRoute({ req, res, url, host: await getPluginHost(settings), readBody, sendJson })) return
+
   if (await handleSkillsRoute({ req, res, url, settings, readBody, sendJson, readProjectInfo, listSkills })) return
 
   if (await handleDeviceRoute({ req, res, url, run, readBody, sendJson })) return
@@ -2762,6 +3257,17 @@ async function handleApi(req, res, url) {
     // callers (no Accept header) get one JSON response instead.
     const wantsStream = String(req.headers.accept ?? '').includes('text/event-stream') && ai.stream
     if (wantsStream) {
+      if (body.useTools) {
+        const host = await getPluginHost(settings)
+        const tools = host.listTools().map((t) => ({
+          type: 'function',
+          function: { name: t.name, description: t.description, parameters: t.parameters },
+        }))
+        if (tools.length > 0) {
+          await runToolChatLoop({ res, ai, messages, tools, host, saveTurn, signal: disconnect.signal })
+          return
+        }
+      }
       const outcome = await streamChat(res, ai, messages)
       if (outcome?.usage) chatMeter.observeUsage(outcome.usage)
       if (outcome?.text) await saveTurn(outcome.text).catch(() => {})
@@ -2772,6 +3278,103 @@ async function handleApi(req, res, url) {
     if (result.usage) chatMeter.observeUsage(result.usage)
     if (result.ok && result.text) await saveTurn(result.text).catch(() => {})
     return sendJson(res, 200, { ...result, mode: 'openai', skill: skill.name, skillAuto: skill.auto })
+  }
+
+  if (url.pathname === '/api/chat/tool-decision') {
+    const body = await readBody(req)
+    const approvalId = String(body.approvalId ?? '').trim()
+    const decision = body.decision === 'approve' ? 'approve' : 'deny'
+    const pending = pendingToolApprovals.get(approvalId)
+    if (!pending) return sendJson(res, 404, { error: '审批请求已过期或不存在' })
+    pendingToolApprovals.delete(approvalId)
+
+    const disconnect = new AbortController()
+    res.on('close', () => {
+      if (!res.writableEnded) disconnect.abort()
+    })
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache',
+      connection: 'keep-alive',
+    })
+    const send = (payload) => {
+      if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`)
+    }
+    for (const tc of pending.calls) {
+      const args = parseToolArgs(tc.function.arguments)
+      send({ toolCall: { id: tc.id, name: tc.function.name, args, auto: false } })
+      if (decision === 'approve') {
+        const exec = await execPluginToolCall(pending.host, tc)
+        send({ toolResult: { id: tc.id, name: exec.name, ok: exec.ok, result: exec.result } })
+        pending.messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(exec.result) })
+      } else {
+        const denied = { ok: false, denied: true, error: '用户拒绝执行该工具' }
+        send({ toolResult: { id: tc.id, name: tc.function.name, ok: false, result: denied } })
+        pending.messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(denied) })
+      }
+    }
+    // Continue the agent loop using the same open SSE stream.
+    let activeTools = pending.tools
+    let accumulatedText = pending.accumulatedText || ''
+    let lastUsage = null
+    try {
+      for (let turn = 0; turn < MAX_TOOL_TURNS; turn += 1) {
+        const step = await streamChatStep({ send, ai: pending.ai, messages: pending.messages, tools: activeTools, signal: disconnect.signal })
+        if (!step.ok) {
+          if (step.error) send({ error: step.error, url: step.url })
+          return
+        }
+        if (step.usage) {
+          lastUsage = step.usage
+          chatMeter.observeUsage(step.usage)
+        }
+        if (step.text) accumulatedText += step.text
+        if (!step.toolCalls.length) {
+          send({
+            done: true,
+            text: accumulatedText,
+            reasoning: step.reasoning,
+            url: step.url,
+            model: pending.ai.model,
+            usage: lastUsage,
+            finishReason: step.finishReason,
+            contentChars: accumulatedText.length,
+            reasoningChars: step.reasoning.length,
+          })
+          if (accumulatedText) await pending.saveTurn(accumulatedText).catch(() => {})
+          return
+        }
+        pending.messages.push({ role: 'assistant', content: step.text || '', tool_calls: step.toolCalls })
+        const nextApproval = []
+        for (const tc of step.toolCalls) {
+          if (AUTO_APPROVE_TOOLS.has(tc.function.name)) {
+            const args = parseToolArgs(tc.function.arguments)
+            send({ toolCall: { id: tc.id, name: tc.function.name, args, auto: true } })
+            const exec = await execPluginToolCall(pending.host, tc)
+            send({ toolResult: { id: tc.id, name: exec.name, ok: exec.ok, result: exec.result } })
+            pending.messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(exec.result) })
+          } else {
+            nextApproval.push(tc)
+          }
+        }
+        if (nextApproval.length > 0) {
+          const nextId = randomUUID()
+          pendingToolApprovals.set(nextId, { ...pending, createdAt: Date.now(), calls: nextApproval, accumulatedText })
+          setTimeout(() => pendingToolApprovals.delete(nextId), 15 * 60 * 1000).unref?.()
+          send({
+            toolApproval: {
+              approvalId: nextId,
+              calls: nextApproval.map((tc) => ({ id: tc.id, name: tc.function.name, args: parseToolArgs(tc.function.arguments) })),
+            },
+          })
+          return
+        }
+      }
+      send({ done: true, text: accumulatedText, model: pending.ai.model, usage: lastUsage, finishReason: 'tool_turns' })
+      if (accumulatedText) await pending.saveTurn(accumulatedText).catch(() => {})
+    } finally {
+      if (!res.writableEnded) res.end()
+    }
   }
 
   /* ---------- STC ISP & Universal MCU Flasher routes ---------- */

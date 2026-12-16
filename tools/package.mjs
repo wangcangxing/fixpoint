@@ -42,6 +42,9 @@ const ENGINES = [
   'keil-tokens.mjs',
   'keil-skill-install.mjs',
   'keil-project.mjs',
+  'keil-plugin-host.mjs',
+  'keil-builtin-plugins.mjs',
+  'keil-license.mjs',
 ]
 
 await rm(stage, { recursive: true, force: true })

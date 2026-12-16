@@ -73,6 +73,7 @@ try {
 
   const initial = await getSettings()
   check('未配置时默认界面语言为 zh', initial.ui.language, 'zh')
+  check('未配置时默认界面主题为 dark', initial.ui.theme, 'dark')
 
   const english = await postSettings({ ui: { language: 'en' } })
   check('POST 返回英文界面语言', english.ui.language, 'en')
@@ -86,6 +87,22 @@ try {
   }
 
   await postSettings({ ui: { language: 'en' } })
+  const light = await postSettings({ ui: { theme: 'light' } })
+  check('POST 返回浅色主题', light.ui.theme, 'light')
+  const afterLight = await getSettings()
+  check('随后 GET 保留浅色主题', afterLight.ui.theme, 'light')
+  check('只传主题不重置英文界面语言', afterLight.ui.language, 'en')
+
+  for (const invalid of ['blue', '', null, 42]) {
+    await postSettings({ ui: { theme: invalid } })
+    const afterInvalid = await getSettings()
+    check(`非法主题 ${JSON.stringify(invalid)} 归一化为 dark`, afterInvalid.ui.theme, 'dark')
+    check(`非法主题 ${JSON.stringify(invalid)} 保留英文界面语言`, afterInvalid.ui.language, 'en')
+  }
+
+  const restoredLight = await postSettings({ ui: { theme: 'light' } })
+  check('非法主题后恢复浅色主题', restoredLight.ui.theme, 'light')
+
   await Promise.all([
     postSettings({ editor: { fontSize: 17 } }),
     postSettings({ editor: { tabSize: 8 } }),
@@ -94,12 +111,15 @@ try {
   ])
   const merged = await getSettings()
   check('并发设置补丁保留英文界面语言', merged.ui.language, 'en')
+  check('并发设置补丁保留浅色主题', merged.ui.theme, 'light')
   check('并发设置补丁均成功合并', [
     merged.editor.fontSize,
     merged.editor.tabSize,
     merged.ai.temperature,
     merged.workspace,
   ], [17, 8, 0.7, 'language-regression.uvmpw'])
+  const persistedFinal = JSON.parse(await readFile(settingsPath, 'utf8'))
+  check('settings 文件中 ui.theme 持久化为 light', persistedFinal.ui.theme, 'light')
 } catch (error) {
   failed += 1
   console.log(`FAIL  测试异常: ${error.stack ?? error.message}`)

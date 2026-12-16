@@ -30,4 +30,9 @@ demo/*.uvgui.*
 reports/
 执行报告-*.md
 
+# 离线授权私钥与本机授权文件（绝不入库）
+.license-private.pem
+*.pem.enc
+*.lic
+
 *.docx

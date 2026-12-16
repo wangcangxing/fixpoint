@@ -78,8 +78,12 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       spellcheck: false,
+      devTools: !app.isPackaged,
     },
   })
+  if (app.isPackaged) {
+    win.webContents.on('devtools-opened', () => win.webContents.closeDevTools())
+  }
   win.once('ready-to-show', () => win.show())
   win.loadURL(URL_BASE)
   // Only ordinary web/mail links leave the app. Dangerous schemes never reach

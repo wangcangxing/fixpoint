@@ -253,7 +253,7 @@ export async function handleFlashRoute({
       const n = Number(v);
       return Number.isFinite(n) ? n : undefined;
     };
-    const result = await runBuildFlashPipeline({
+    const pipelineParams = {
       project: body.project || settings.project || '',
       filePath: body.filePath ? String(body.filePath).trim() : '',
       mode,
@@ -271,7 +271,38 @@ export async function handleFlashRoute({
       dryRun: body.dryRun !== false,
       skipBuild: Boolean(body.skipBuild),
       run,
-    });
+    };
+    const accept = String(req.headers?.accept ?? '').toLowerCase();
+    if (accept.includes('text/event-stream')) {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+      });
+      let clientGone = false;
+      res.on('close', () => {
+        if (res.writableEnded) return;
+        clientGone = true;
+      });
+      const frame = (payload) => {
+        if (!clientGone && !res.writableEnded && !res.destroyed) {
+          res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        }
+      };
+      try {
+        const result = await runBuildFlashPipeline({
+          ...pipelineParams,
+          send: (event) => frame(event),
+        });
+        frame({ type: 'done', result });
+      } catch (err) {
+        frame({ type: 'done', result: { ok: false, error: err?.message || String(err) } });
+      } finally {
+        if (!res.writableEnded) res.end();
+      }
+      return true;
+    }
+    const result = await runBuildFlashPipeline(pipelineParams);
     sendJson(res, result.ok ? 200 : 400, result);
     return true;
   }

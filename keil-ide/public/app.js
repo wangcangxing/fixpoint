@@ -41,6 +41,45 @@ let chatHistoryGeneration = 0
 const $ = (id) => document.getElementById(id)
 const t = (source, vars) => globalThis.FixpointI18n?.t(source, vars) ?? String(source ?? '')
 
+/* ---------- auto-hide scrollbars: show while scrolling, fade shortly after stop ---------- */
+
+const scrollRevealTimers = new WeakMap()
+document.addEventListener('scroll', (event) => {
+  const target = event.target
+  if (!(target instanceof Element)) return
+  target.classList.add('is-scrolling')
+  const previous = scrollRevealTimers.get(target)
+  if (previous) clearTimeout(previous)
+  scrollRevealTimers.set(target, setTimeout(() => {
+    target.classList.remove('is-scrolling')
+    scrollRevealTimers.delete(target)
+  }, 800))
+}, { capture: true, passive: true })
+
+/* ---------- button ripple: press feedback at the pointer (reduced-motion aware) ---------- */
+
+const reducedMotionMedia = globalThis.matchMedia ? globalThis.matchMedia('(prefers-reduced-motion: reduce)') : null
+document.addEventListener('pointerdown', (event) => {
+  if (typeof event.button === 'number' && event.button !== 0) return
+  if (reducedMotionMedia?.matches) return
+  const target = event.target
+  const button = target instanceof Element ? target.closest('button') : null
+  if (!button || button.disabled) return
+  const rect = button.getBoundingClientRect()
+  if (!rect.width || !rect.height) return
+  const size = Math.max(rect.width, rect.height) * 1.7
+  const ripple = document.createElement('span')
+  ripple.className = 'btn-ripple'
+  ripple.style.width = `${size}px`
+  ripple.style.height = `${size}px`
+  ripple.style.left = `${event.clientX - rect.left - size / 2}px`
+  ripple.style.top = `${event.clientY - rect.top - size / 2}px`
+  button.appendChild(ripple)
+  const remove = () => ripple.remove()
+  ripple.addEventListener('animationend', remove, { once: true })
+  setTimeout(remove, 650)
+})
+
 /** Fetch JSON with a friendly error. */
 async function api(path, options) {
   const response = await fetch(path, options)
@@ -126,6 +165,7 @@ function multilineNote(mode) {
 
 /** Re-render only app-owned dynamic labels; conversation/model/code text is untouched. */
 function refreshLanguageSensitiveUi() {
+  applyUiThemeDom(currentUiTheme())
   renderChips()
   renderTree()
   renderProblems()
@@ -164,6 +204,283 @@ async function setUiLanguage(next, { persist = true } = {}) {
     $('ui-language').value = restored
     $('ui-language').title = t('语言保存失败，已恢复原设置')
     refreshLanguageSensitiveUi()
+    return restored
+  }
+}
+
+/* ---------- interface theme ---------- */
+
+function normalizeUiTheme(value) {
+  return value === 'light' ? 'light' : 'dark'
+}
+
+function currentUiTheme() {
+  return normalizeUiTheme(document.documentElement.dataset.theme || state.settings?.ui?.theme)
+}
+
+/** Monaco theme name for a UI theme (custom themes keep the editor transparent). */
+function monacoThemeName(theme) {
+  return normalizeUiTheme(theme) === 'light' ? 'fixpoint-light' : 'fixpoint-dark'
+}
+
+/** Register transparent-background Monaco themes once the editor bundle is ready. */
+function defineFixpointMonacoThemes(monaco) {
+  const transparent = '#00000000'
+  const colors = {
+    'editor.background': transparent,
+    'editorGutter.background': transparent,
+    // Overview ruler is a <canvas> painted with this color; leaving it unset made
+    // Monaco paint a solid black bar down the editor's right edge.
+    'editorOverviewRuler.background': transparent,
+    'editorOverviewRuler.border': transparent,
+  }
+  monaco.editor.defineTheme('fixpoint-dark', {
+    base: 'vs-dark',
+    inherit: true,
+    rules: [],
+    colors: {
+      ...colors,
+      'minimap.background': '#21232899',
+      // Sticky scroll is an overlay pinned over code. Its default background follows
+      // editor.background (transparent here), which ghosts text; give it the opaque
+      // composite of the dark glass pane so pinned scope lines cover cleanly.
+      'editorStickyScroll.background': '#212328',
+      'editorStickyScrollHover.background': '#2a2e36',
+      'editorStickyScroll.border': '#ffffff14',
+      'editorStickyScroll.shadow': '#00000028',
+    },
+  })
+  monaco.editor.defineTheme('fixpoint-light', {
+    base: 'vs',
+    inherit: true,
+    rules: [],
+    colors: {
+      ...colors,
+      'minimap.background': '#fbfcfe99',
+      'editorStickyScroll.background': '#fbfcfe',
+      'editorStickyScrollHover.background': '#eef1f5',
+      'editorStickyScroll.border': '#0f172a18',
+      'editorStickyScroll.shadow': '#0f172a14',
+    },
+  })
+}
+
+/** Keep the root data attribute, the toggle button and Monaco on the same theme. */
+function applyUiThemeDom(theme) {
+  const applied = normalizeUiTheme(theme)
+  document.documentElement.dataset.theme = applied
+  const button = $('btn-theme-toggle')
+  if (button) {
+    button.textContent = applied === 'light' ? t('浅色') : t('深色')
+    button.title = applied === 'light' ? t('切换到深色模式') : t('切换到浅色模式')
+  }
+  if (state.monaco?.editor?.setTheme) {
+    try {
+      state.monaco.editor.setTheme(monacoThemeName(applied))
+    } catch { /* Monaco may be mid-teardown */ }
+  }
+  return applied
+}
+
+let bgDraftImage = ''
+
+function normalizeBgLocal(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const mode = ['particles', 'grid', 'solid', 'image'].includes(src.mode) ? src.mode : 'particles'
+  return {
+    mode,
+    image: typeof src.image === 'string' ? src.image : '',
+    glassOpacity: Number.isFinite(Number(src.glassOpacity)) ? Number(src.glassOpacity) : 0.72,
+    gridOpacity: Number.isFinite(Number(src.gridOpacity)) ? Number(src.gridOpacity) : 0.1,
+    imageDim: Number.isFinite(Number(src.imageDim)) ? Number(src.imageDim) : 0.35,
+    imageBlur: Number.isFinite(Number(src.imageBlur)) ? Number(src.imageBlur) : 0,
+  }
+}
+
+function applyBackgroundDom(raw) {
+  const bg = normalizeBgLocal(raw)
+  const root = document.documentElement
+  const body = document.body
+  body.dataset.bgMode = bg.mode
+  root.style.setProperty('--panel-glass-alpha', String(bg.glassOpacity))
+  root.style.setProperty('--bg-grid-alpha', String(bg.gridOpacity))
+  root.style.setProperty('--bg-image-dim', String(bg.imageDim))
+  root.style.setProperty('--bg-image-blur', `${bg.imageBlur}px`)
+  const layer = $('bg-image-layer')
+  if (layer) {
+    if (bg.mode === 'image' && bg.image) {
+      layer.style.backgroundImage = `url("${bg.image.replace(/"/g, '')}")`
+      layer.classList.remove('hidden')
+    } else {
+      layer.style.backgroundImage = ''
+      layer.classList.add('hidden')
+    }
+  }
+  globalThis.FixpointParticles?.setEnabled(bg.mode === 'particles')
+  return bg
+}
+
+function fillBackgroundForm(raw) {
+  const bg = normalizeBgLocal(raw)
+  bgDraftImage = bg.image
+  if ($('bg-mode')) $('bg-mode').value = bg.mode
+  if ($('bg-glass-opacity')) $('bg-glass-opacity').value = String(Math.round(bg.glassOpacity * 100))
+  if ($('bg-grid-opacity')) $('bg-grid-opacity').value = String(Math.round(bg.gridOpacity * 100))
+  if ($('bg-image-dim')) $('bg-image-dim').value = String(Math.round(bg.imageDim * 100))
+  if ($('bg-image-blur')) $('bg-image-blur').value = String(bg.imageBlur)
+  syncBackgroundFormLabels()
+}
+
+function syncBackgroundFormLabels() {
+  if ($('bg-glass-val')) $('bg-glass-val').textContent = `${$('bg-glass-opacity').value}%`
+  if ($('bg-grid-val')) $('bg-grid-val').textContent = `${$('bg-grid-opacity').value}%`
+  if ($('bg-dim-val')) $('bg-dim-val').textContent = `${$('bg-image-dim').value}%`
+  if ($('bg-blur-val')) $('bg-blur-val').textContent = `${$('bg-image-blur').value} px`
+  if ($('bg-image-state')) {
+    $('bg-image-state').textContent = bgDraftImage ? t('已选择图片') : t('未选择图片')
+  }
+  const isImg = $('bg-mode')?.value === 'image'
+  for (const id of ['bg-image-row', 'bg-dim-row', 'bg-blur-row']) {
+    $(id)?.classList.toggle('hidden', !isImg)
+  }
+}
+
+function readBackgroundForm() {
+  return normalizeBgLocal({
+    mode: $('bg-mode')?.value,
+    image: bgDraftImage,
+    glassOpacity: Number($('bg-glass-opacity')?.value ?? 72) / 100,
+    gridOpacity: Number($('bg-grid-opacity')?.value ?? 10) / 100,
+    imageDim: Number($('bg-image-dim')?.value ?? 35) / 100,
+    imageBlur: Number($('bg-image-blur')?.value ?? 0),
+  })
+}
+
+let bootSplashMinMs = 700
+
+function normalizeSplashLocal(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const style = ['circuit', 'pulse', 'minimal'].includes(src.style) ? src.style : 'circuit'
+  const accent = String(src.accentColor ?? '').trim()
+  return {
+    enabled: src.enabled !== false,
+    style,
+    title: String(src.title ?? 'Fixpoint').trim().slice(0, 40) || 'Fixpoint',
+    subtitle: String(src.subtitle ?? '正在启动…').trim().slice(0, 80) || '正在启动…',
+    durationMs: Number.isFinite(Number(src.durationMs)) ? Math.min(3000, Math.max(0, Math.round(Number(src.durationMs)))) : 700,
+    accentColor: /^#[0-9a-f]{6}$/i.test(accent) ? accent : '',
+  }
+}
+
+function applySplashDom(raw) {
+  const sp = normalizeSplashLocal(raw)
+  bootSplashMinMs = sp.enabled ? sp.durationMs : 0
+  const screen = $('boot-screen')
+  if (!screen) return sp
+  screen.dataset.style = sp.style
+  if (sp.accentColor) screen.style.setProperty('--boot-accent', sp.accentColor)
+  else screen.style.removeProperty('--boot-accent')
+  const word = $('boot-word')
+  if (word) {
+    word.textContent = ''
+    if (sp.title === 'Fixpoint') {
+      word.append('Fix')
+      const b = document.createElement('b')
+      b.textContent = 'point'
+      word.append(b)
+    } else {
+      word.textContent = sp.title
+    }
+  }
+  const cap = $('boot-caption')
+  if (cap) cap.textContent = sp.subtitle === '正在启动…' ? t('正在启动…') : sp.subtitle
+  return sp
+}
+
+function fillSplashForm(raw) {
+  const sp = normalizeSplashLocal(raw)
+  if ($('splash-enabled')) $('splash-enabled').checked = sp.enabled
+  if ($('splash-style')) $('splash-style').value = sp.style
+  if ($('splash-title')) $('splash-title').value = sp.title
+  if ($('splash-subtitle')) $('splash-subtitle').value = sp.subtitle
+  if ($('splash-duration')) $('splash-duration').value = String(sp.durationMs)
+  if ($('splash-duration-val')) $('splash-duration-val').textContent = `${sp.durationMs}ms`
+  if ($('splash-accent')) $('splash-accent').value = sp.accentColor
+}
+
+function readSplashForm() {
+  return normalizeSplashLocal({
+    enabled: $('splash-enabled')?.checked !== false,
+    style: $('splash-style')?.value,
+    title: $('splash-title')?.value,
+    subtitle: $('splash-subtitle')?.value,
+    durationMs: Number($('splash-duration')?.value ?? 700),
+    accentColor: $('splash-accent')?.value,
+  })
+}
+
+function previewSplash() {
+  const sp = applySplashDom(readSplashForm())
+  const screen = $('boot-screen')
+  if (!screen) return
+  clearTimeout(bootSplashFallback)
+  bootSplashHiding = false
+  bootSplashShownAt = typeof performance !== 'undefined' ? performance.now() : 0
+  screen.classList.remove('leaving', 'hidden')
+  screen.removeAttribute('aria-hidden')
+  const dur = Math.max(700, sp.durationMs)
+  bootSplashFallback = setTimeout(() => hideBootScreen({ skipMin: true }), dur + 200)
+}
+
+async function refreshLicenseStatus() {
+  try {
+    const lic = await api('/api/license')
+    state.license = lic
+    const chip = $('license-chip')
+    if (chip) {
+      chip.classList.remove('ok', 'bad', 'dim', 'hidden')
+      if (lic.valid) {
+        chip.classList.add('ok')
+        chip.textContent = t('已授权') + (lic.licensee ? ` · ${lic.licensee}` : '')
+      } else if (lic.status === 'expired' || lic.status === 'mismatch' || lic.status === 'invalid') {
+        chip.classList.add('bad')
+        chip.textContent = lic.status === 'expired' ? t('授权已过期') : t('授权无效')
+      } else {
+        chip.classList.add('dim', 'hidden')
+        chip.textContent = t('未激活')
+      }
+    }
+    if ($('lic-machine-id')) $('lic-machine-id').value = lic.currentMachineId || ''
+    const badge = $('lic-status-badge')
+    if (badge) {
+      badge.classList.remove('ok', 'bad', 'dim')
+      badge.classList.add(lic.valid ? 'ok' : (lic.status === 'unlicensed' ? 'dim' : 'bad'))
+      badge.textContent = lic.valid ? `${t('状态')}: ${t('已激活')}` : `${t('状态')}: ${t(lic.status === 'unlicensed' ? '未激活' : '无效')}`
+    }
+    if ($('lic-meta')) {
+      $('lic-meta').textContent = lic.valid
+        ? `${lic.licensee || '-'} (${lic.plan || 'pro'})${lic.expiresAt ? ` · ${t('有效期至')} ${lic.expiresAt.slice(0, 10)}` : ` · ${t('永久')}`}`
+        : (lic.error || '')
+    }
+  } catch { /* ignore when offline */ }
+}
+
+/** Apply immediately, then persist just the UI preference. Roll back on failure. */
+async function setUiTheme(next, { persist = true } = {}) {
+  const previous = currentUiTheme()
+  const applied = normalizeUiTheme(next)
+  state.settings.ui = { ...(state.settings.ui ?? {}), theme: applied }
+  applyUiThemeDom(applied)
+  if (!persist) return applied
+  try {
+    const saved = await post('/api/settings', { ui: { theme: applied } })
+    state.settings.ui = { ...(state.settings.ui ?? {}), ...(saved.ui ?? {}) }
+    return applied
+  } catch (error) {
+    const restored = previous
+    state.settings.ui = { ...(state.settings.ui ?? {}), theme: restored }
+    applyUiThemeDom(restored)
+    $('btn-theme-toggle').title = t('主题保存失败，已恢复原设置')
     return restored
   }
 }
@@ -1486,6 +1803,15 @@ async function send() {
   // `/skill-name rest…` picks a skill for this one message (Continue-style slash
   // command); otherwise the picker decides.
   const typed = $('prompt').value.trim()
+  if (/^\/(egg|author|fixpoint)$/i.test(typed)) {
+    const _w = ['wang', 'cang', 'xing'].join('')
+    const dev = state.info?.device || '8051'
+    appendMessage('user', t('我'), typed)
+    $('prompt').value = ''
+    globalThis.FixpointParticles?.burst?.()
+    appendMessage('ai', 'Fixpoint', `**Fixpoint** · Powered by **${_w}**\n\n\`\`\`asm\nMOV A, #51H      ; Target: ${dev}\nMOV DPTR, #0x4870 ; Crafted by ${_w}\nSJMP $\n\`\`\`\n\n> 彩蛋提示：试试连续点击左上角 **Fixpoint** 5 次，或在非输入区敲 \`↑↑↓↓←→←→BA\`！`)
+    return
+  }
   let skill = $('skill').value
   let userText = typed
   const slash = /^\/([^\s/]+)\s*([\s\S]*)$/.exec(typed)
@@ -1524,7 +1850,7 @@ async function send() {
     const response = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
-      body: JSON.stringify({ prompt, project: state.settings.project, skill, images }),
+      body: JSON.stringify({ prompt, project: state.settings.project, skill, images, useTools: true }),
       signal: controller.signal,
     })
     const type = response.headers.get('content-type') ?? ''
@@ -1538,24 +1864,129 @@ async function send() {
       const box = appendMessage('ai', t('AI（流式 · {model}）', { model: ai.model || 'openai' }), '')
       // Incremental: appends finished blocks, re-renders only the last open one.
       const renderStreaming = createStreamRenderer(box)
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
       let full = ''
       let reasoning = ''
       let usage = null
       let lastRender = 0
       let finishReason = ''
       let charLimit = 0
-      const handlePayload = (payload) => {
-        if (payload.error) {
-          box.className = 'msg err'
-          box.setBody(t('调用失败: {error}', { error: payload.error }))
+      const finalizeStream = () => {
+        state.lastReply = full
+        if (reasoning) setThinkText(box, reasoning)
+        if (full) {
+          box.setBody(full)
+          if (finishReason === 'chars') {
+            box.bodyEl.appendChild(charLimitNote({ limit: charLimit, chars: full.length + reasoning.length }))
+          } else if (finishReason === 'length') {
+            box.bodyEl.appendChild(truncationNote())
+          }
+        } else if (!box.querySelector('.tool-approval')) {
+          box.setBody('')
+          box.bodyEl.appendChild(
+            emptyReplyNote({
+              reasoning,
+              finishReason,
+              usage,
+              maxTokens: chatModelEntry()?.maxOutputTokens || ai.maxTokens,
+            }),
+          )
         }
-        if (payload.reason) {
-          reasoning += payload.reason
-          setThinkText(box, reasoning)
-        }
+        $('transcript').scrollTop = $('transcript').scrollHeight
+        $('btn-apply').disabled = !extractCodeBlock(full)
+        maybeAutoDiff(full)
+      }
+      const consumeSse = async (resp) => {
+        const reader = resp.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        const handlePayload = (payload) => {
+          if (payload.error) {
+            box.className = 'msg err'
+            box.setBody(t('调用失败: {error}', { error: payload.error }))
+          }
+          if (payload.reason) {
+            reasoning += payload.reason
+            setThinkText(box, reasoning)
+          }
+          if (payload.toolCall) {
+            let trace = box.querySelector('.tool-trace')
+            if (!trace) {
+              trace = document.createElement('div')
+              trace.className = 'tool-trace'
+              box.bodyEl.parentNode.insertBefore(trace, box.bodyEl)
+            }
+            const det = document.createElement('details')
+            det.className = 'tool-card'
+            det.dataset.toolId = payload.toolCall.id
+            const sum = document.createElement('summary')
+            sum.textContent = `⚙ ${payload.toolCall.name} · ${t('执行中…')}`
+            const pre = document.createElement('pre')
+            pre.textContent = JSON.stringify(payload.toolCall.args ?? {}, null, 2)
+            det.append(sum, pre)
+            trace.appendChild(det)
+          }
+          if (payload.toolResult) {
+            const det = box.querySelector(`.tool-card[data-tool-id="${CSS.escape(payload.toolResult.id)}"]`)
+            if (det) {
+              const sum = det.querySelector('summary')
+              if (sum) {
+                sum.textContent = `${payload.toolResult.ok ? '✓' : '✕'} ${payload.toolResult.name}`
+                sum.classList.add(payload.toolResult.ok ? 'ok' : 'bad')
+              }
+              const resPre = document.createElement('pre')
+              resPre.className = 'tool-result-pre'
+              resPre.textContent = JSON.stringify(payload.toolResult.result ?? {}, null, 2).slice(0, 1800)
+              det.appendChild(resPre)
+            }
+          }
+          if (payload.toolApproval) {
+            let trace = box.querySelector('.tool-trace')
+            if (!trace) {
+              trace = document.createElement('div')
+              trace.className = 'tool-trace'
+              box.bodyEl.parentNode.insertBefore(trace, box.bodyEl)
+            }
+            const card = document.createElement('div')
+            card.className = 'tool-approval'
+            const title = document.createElement('div')
+            title.className = 'tool-approval-title'
+            title.textContent = t('需要审批才能执行以下工具：')
+            const list = document.createElement('pre')
+            list.textContent = (payload.toolApproval.calls ?? []).map((c) => `${c.name}(${JSON.stringify(c.args)})`).join('\n')
+            const row = document.createElement('div')
+            row.className = 'tool-approval-actions'
+            const btnOk = document.createElement('button')
+            btnOk.className = 'primary tiny'
+            btnOk.textContent = t('允许执行')
+            const btnNo = document.createElement('button')
+            btnNo.className = 'tiny ghost'
+            btnNo.textContent = t('拒绝')
+            const decide = async (decision) => {
+              btnOk.disabled = true
+              btnNo.disabled = true
+              title.textContent = decision === 'approve' ? t('已允许执行，继续生成…') : t('已拒绝执行，继续生成…')
+              try {
+                const nextResp = await fetch('/api/chat/tool-decision', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+                  body: JSON.stringify({ approvalId: payload.toolApproval.approvalId, decision }),
+                })
+                if (nextResp.ok && (nextResp.headers.get('content-type') ?? '').includes('text/event-stream')) {
+                  await consumeSse(nextResp)
+                  finalizeStream()
+                }
+              } catch (err) {
+                title.textContent = t('审批提交失败: {error}', { error: err.message })
+              }
+            }
+            btnOk.onclick = () => decide('approve')
+            btnNo.onclick = () => decide('deny')
+            row.append(btnOk, btnNo)
+            card.append(title, list, row)
+            trace.appendChild(card)
+            const pane = $('transcript')
+            pane.scrollTop = pane.scrollHeight
+          }
         if (payload.delta) {
           // First real answer token: fold the thoughts away so the answer is the
           // thing being read (it can still be reopened).
@@ -1613,33 +2044,8 @@ async function send() {
           // ignore a partial frame at EOF
         }
       }
-      buffer = ''
-      state.lastReply = full
-      if (reasoning) setThinkText(box, reasoning)
-      if (full) {
-        box.setBody(full)
-        // Which cap stopped it: our character budget or the provider's own limit.
-        if (finishReason === 'chars') {
-          box.bodyEl.appendChild(charLimitNote({ limit: charLimit, chars: full.length + reasoning.length }))
-        } else if (finishReason === 'length') {
-          box.bodyEl.appendChild(truncationNote())
-        }
-      } else {
-        // Never leave a silent blank bubble: explain what came back instead.
-        box.setBody('')
-        box.bodyEl.appendChild(
-          emptyReplyNote({
-            reasoning,
-            finishReason,
-            usage,
-            maxTokens: chatModelEntry()?.maxOutputTokens || ai.maxTokens,
-          }),
-        )
-      }
-      $('transcript').scrollTop = $('transcript').scrollHeight
-      $('btn-apply').disabled = !extractCodeBlock(full)
-      // Auto-open the side-by-side diff: current file vs the AI's block.
-      maybeAutoDiff(full)
+      await consumeSse(response)
+      finalizeStream()
       return
     }
 
@@ -1753,7 +2159,7 @@ function ensureDiffEditor() {
     modified: monaco.editor.createModel('', 'c51'),
   }
   state.diffEditor = monaco.editor.createDiffEditor($('diff-editor'), {
-    theme: 'vs-dark',
+    theme: monacoThemeName(currentUiTheme()),
     automaticLayout: true,
     readOnly: true,
     originalEditable: false,
@@ -2270,6 +2676,9 @@ async function openSettings() {
   $('editor-wordwrap').checked = editor.wordWrap === 'on'
   $('editor-minimap').checked = editor.minimap === true
   $('editor-tabsize').value = editor.tabSize ?? 4
+  fillBackgroundForm(settings.background)
+  fillSplashForm(settings.splash)
+  await refreshLicenseStatus()
 
   // --- 技能 ---
   const skills = settings.skills ?? {}
@@ -2340,7 +2749,7 @@ function formSettingsPatch() {
   const key = $('ai-key').value.trim()
   if (key) ai.apiKey = key
   return {
-    ui: { language: globalThis.FixpointI18n?.language ?? state.settings.ui?.language ?? 'zh' },
+    ui: { language: globalThis.FixpointI18n?.language ?? state.settings.ui?.language ?? 'zh', theme: currentUiTheme() },
     ai,
     // The whole list, not just the active entry: the dialog edits several models
     // and one save should persist them all.
@@ -2364,6 +2773,8 @@ function formSettingsPatch() {
       minimap: $('editor-minimap').checked,
       tabSize: Number($('editor-tabsize').value) || 4,
     },
+    background: readBackgroundForm(),
+    splash: readSplashForm(),
     skills: {
       autoInject: $('skills-auto-inject').checked,
       sharedDsh: $('skills-shared-dsh').checked,
@@ -2407,6 +2818,8 @@ async function saveSettings() {
   state.chatModelId = saved.activeModelId ?? state.chatModelId
   renderChatModelChip()
   applyEditorSettings()
+  applyBackgroundDom(saved.background)
+  applySplashDom(saved.splash)
   renderAiChip(saved.ai)
   renderInlineChip()
   await loadSkills()
@@ -2827,6 +3240,7 @@ function startMonaco() {
     require.config({ paths: { vs: '/vs' } })
     require(['vs/editor/editor.main'], (monaco) => {
     state.monaco = monaco
+    defineFixpointMonacoThemes(monaco)
     monaco.languages.register({ id: 'c51' })
     monaco.languages.setLanguageConfiguration('c51', {
       comments: { lineComment: '//', blockComment: ['/*', '*/'] },
@@ -2890,7 +3304,7 @@ function startMonaco() {
     state.editor = monaco.editor.create($('editor'), {
       value: t('// 选择左侧文件开始编辑'),
       language: 'c51',
-      theme: 'vs-dark',
+      theme: monacoThemeName(currentUiTheme()),
       automaticLayout: true,
       fontSize: 13,
       minimap: { enabled: false },
@@ -3961,6 +4375,127 @@ function setDevOutput(id, text) {
   if (box) box.textContent = String(text ?? '')
 }
 
+function clearDevOutput(id) {
+  const box = $(id)
+  if (box) box.textContent = ''
+}
+
+/** Append one `.dev-line` row built from strings / styled text / link buttons. */
+function appendDevLine(id, parts, className) {
+  const box = $(id)
+  if (!box) return null
+  const row = document.createElement('div')
+  row.className = `dev-line${className ? ` ${className}` : ''}`
+  const list = Array.isArray(parts) ? parts : [parts]
+  for (const part of list) {
+    if (part == null) continue
+    if (typeof part === 'string') {
+      row.appendChild(document.createTextNode(part))
+      continue
+    }
+    if (part.link) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = `dev-link${part.className ? ` ${part.className}` : ''}`
+      button.textContent = String(part.text ?? '')
+      if (part.title) button.title = String(part.title)
+      if (typeof part.onClick === 'function') button.addEventListener('click', part.onClick)
+      row.appendChild(button)
+      continue
+    }
+    if (part.className) {
+      const span = document.createElement('span')
+      span.className = part.className
+      span.textContent = String(part.text ?? '')
+      row.appendChild(span)
+      continue
+    }
+    row.appendChild(document.createTextNode(String(part.text ?? '')))
+  }
+  box.appendChild(row)
+  return row
+}
+
+/** Append a `.dev-actions` row of tiny buttons. */
+function appendDevActions(id, actions) {
+  const box = $(id)
+  if (!box) return null
+  const row = document.createElement('div')
+  row.className = 'dev-actions'
+  for (const action of actions ?? []) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'tiny'
+    button.textContent = String(action.label ?? '')
+    if (action.title) button.title = String(action.title)
+    if (action.disabled) button.disabled = true
+    if (typeof action.onClick === 'function') button.addEventListener('click', action.onClick)
+    row.appendChild(button)
+  }
+  box.appendChild(row)
+  return row
+}
+
+/** Close devtools and reveal a line in the current editor. */
+function jumpToCurrentLine(line) {
+  closeDevtools()
+  if (!state.editor || !state.current) return
+  const target = Number(line)
+  if (!Number.isFinite(target) || target < 1) return
+  state.editor.revealLineInCenter(target)
+  state.editor.setPosition({ lineNumber: target, column: 1 })
+  state.editor.focus()
+}
+
+/** Jump from a memory-map symbol row to its definition, honouring readRoots. */
+async function jumpToSymbol(name) {
+  const symbol = findSymbol(name)
+  if (!symbol?.source?.file) return
+  closeDevtools()
+  const file = symbol.source.file
+  const line = symbol.source.line ?? 1
+  const allowed = (state.readRoots ?? []).some((root) => {
+    const prefix = String(root).replace(/[\\/]+$/, '').toLowerCase()
+    return file.toLowerCase() === prefix || file.toLowerCase().startsWith(`${prefix}\\`)
+  })
+  if (!allowed) {
+    appendMessage('ai', t('跳转'), `${file}:${line}`)
+    return
+  }
+  const opened = await openFileByPath(file)
+  if (!opened || !state.editor) return
+  state.editor.revealLineInCenter(line)
+  state.editor.setPosition({ lineNumber: line, column: 1 })
+  state.editor.focus()
+}
+
+/** Insert code at the editor cursor/selection, then announce it in the chat. */
+function insertDevCode(text, outputId, title, messageText) {
+  if (!state.current || !state.editor) {
+    appendDevLine(outputId, t('当前没有打开的文件，无法插入'), 'dev-error')
+    return false
+  }
+  const editor = state.editor
+  const value = String(text ?? '')
+  let range = editor.getSelection()
+  if (!range) {
+    const position = editor.getPosition() ?? { lineNumber: 1, column: 1 }
+    range = state.monaco?.Range
+      ? new state.monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column)
+      : {
+          startLineNumber: position.lineNumber,
+          startColumn: position.column,
+          endLineNumber: position.lineNumber,
+          endColumn: position.column,
+        }
+  }
+  editor.executeEdits('devtools-insert', [{ range, text: value, forceMoveMarkers: true }])
+  closeDevtools()
+  editor.focus()
+  appendMessage('ai', title, messageText)
+  return true
+}
+
 async function devLint() {
   const source = state.editor ? state.editor.getValue() : (state.current?.text ?? '')
   if (!String(source).trim()) {
@@ -3971,12 +4506,27 @@ async function devLint() {
   try {
     const data = await post('/api/project/lint-c51', { source, filePath: state.current?.path ?? '' })
     const diags = data.diagnostics ?? []
-    const lines = [t('C51 静态检查：{errors} 错误 / {warnings} 警告', { errors: data.errors ?? 0, warnings: data.warnings ?? 0 })]
+    clearDevOutput('dev-lint-output')
+    appendDevLine(
+      'dev-lint-output',
+      t('C51 静态检查：{errors} 错误 / {warnings} 警告', { errors: data.errors ?? 0, warnings: data.warnings ?? 0 }),
+    )
     for (const d of diags) {
-      lines.push(`[${d.rule || 'lint'}] ${d.severity || 'info'}${d.line != null ? ` L${d.line}` : ''}: ${d.message || ''}`)
+      const severity = d.severity || 'info'
+      const parts = [`[${d.rule || 'lint'}] ${severity} `]
+      if (d.line != null) {
+        parts.push({
+          link: true,
+          text: `L${d.line}`,
+          title: t('点击跳到对应行'),
+          onClick: () => jumpToCurrentLine(d.line),
+        })
+      }
+      parts.push(`: ${d.message || ''}`)
+      const lineClass = severity === 'error' ? 'dev-error' : severity === 'warning' ? 'dev-warn' : ''
+      appendDevLine('dev-lint-output', parts, lineClass)
     }
-    if (!diags.length) lines.push(t('未发现问题'))
-    setDevOutput('dev-lint-output', lines.join('\n'))
+    if (!diags.length) appendDevLine('dev-lint-output', t('未发现问题'))
   } catch (error) {
     setDevOutput('dev-lint-output', t('检查失败: {error}', { error: error.message }))
   }
@@ -3995,12 +4545,51 @@ async function devMemory() {
       setDevOutput('dev-memory-output', data.error || t('分析失败'))
       return
     }
+    const id = 'dev-memory-output'
     const summary = data.summary ?? {}
-    const lines = [
-      t('工程: {project} ｜ 器件: {device}', { project: data.project || project, device: data.device || '—' }),
-      data.reportMarkdown || JSON.stringify(summary, null, 2),
-    ]
-    setDevOutput('dev-memory-output', lines.join('\n'))
+    clearDevOutput(id)
+    appendDevLine(id, t('工程: {project} ｜ 器件: {device}', { project: data.project || project, device: data.device || '—' }))
+    for (const [name, info] of Object.entries(summary.spaces ?? {})) {
+      const pct = Number(info?.utilizationPct ?? 0)
+      const used = info?.usedBytes ?? 0
+      const limit = info?.limitBytes ?? 0
+      const overflow = Boolean(info?.overflow)
+      const statusText = overflow ? t('溢出') : pct >= 85 ? t('偏高') : t('正常')
+      const statusClass = overflow ? 'dev-error' : pct >= 85 ? 'dev-warn' : ''
+      appendDevLine(id, [
+        `${name}  ${used} / ${limit} B  ${pct}%  `,
+        { text: statusText, className: statusClass },
+      ])
+    }
+    for (const warning of summary.warnings ?? []) {
+      appendDevLine(id, String(warning), 'dev-warn')
+    }
+    if (!(state.symbols?.symbols ?? []).length && state.settings.project) {
+      const loaded = await api(`/api/symbols?project=${encodeURIComponent(state.settings.project)}`).catch(() => null)
+      if (loaded && Array.isArray(loaded.symbols)) state.symbols = loaded
+    }
+    const listable = (state.symbols?.symbols ?? []).filter(
+      (symbol) => symbol.source?.file && symbol.space && symbol.address && !symbol.system,
+    )
+    if (listable.length) {
+      appendDevLine(id, t('符号（点击定位到定义）：'))
+      const max = 40
+      for (const symbol of listable.slice(0, max)) {
+        appendDevLine(id, [
+          {
+            link: true,
+            text: `${symbol.space}:${symbol.address} ${symbol.name}`,
+            title: t('点击定位到定义'),
+            onClick: () => {
+              jumpToSymbol(symbol.name).catch(() => {})
+            },
+          },
+        ])
+      }
+      if (listable.length > max) {
+        appendDevLine(id, t('… 其余 {count} 个符号未列出', { count: listable.length - max }))
+      }
+    }
   } catch (error) {
     setDevOutput('dev-memory-output', t('分析失败: {error}', { error: error.message }))
   }
@@ -4016,7 +4605,55 @@ async function devTimer() {
   }
   try {
     const data = await api(`/api/timer/calc?${params.toString()}`)
-    setDevOutput('dev-timer-output', JSON.stringify(data, null, 2))
+    if (data.ok === false) {
+      setDevOutput('dev-timer-output', t('计算失败: {error}', { error: data.error || '—' }))
+      return
+    }
+    const id = 'dev-timer-output'
+    clearDevOutput(id)
+    const actualKind = data.kind || kind
+    if (actualKind === 'uart1') {
+      appendDevLine(
+        id,
+        `fosc = ${data.foscMHz} MHz | mode = Timer1 8-bit auto-reload | SMOD = ${data.smod ?? 0}`,
+      )
+      appendDevLine(
+        id,
+        `baud = ${data.requestedBaud} -> ${data.actualBaud} bps | error = ${data.errorPct}%`,
+      )
+      appendDevLine(id, `TH1 = ${data.th1Hex} | TL1 = ${data.th1Hex}`)
+    } else {
+      appendDevLine(
+        id,
+        `fosc = ${data.foscMHz} MHz | mode = ${data.mode} | period = ${data.requestedUs} us`,
+      )
+      appendDevLine(id, `actual = ${data.actualUs} us | error = ${data.errorPct}%`)
+      appendDevLine(id, `TH0 = ${data.thHex} | TL0 = ${data.tlHex} | reload = ${data.reloadHex}`)
+      if (data.outOfRange) {
+        appendDevLine(id, t('注意：目标周期超出该模式可计范围，已取边界值'), 'dev-warn')
+      }
+    }
+    const code = String(data.cCode ?? '')
+    if (code) appendDevLine(id, code, 'dev-code')
+    appendDevActions(id, [
+      {
+        label: t('插入到编辑器'),
+        onClick: () => {
+          insertDevCode(data.cCode, id, t('已插入到编辑器'), t('已插入定时器初始化代码'))
+        },
+      },
+      {
+        label: t('复制代码'),
+        onClick: async () => {
+          try {
+            await copyText(data.cCode)
+            appendDevLine(id, t('已复制'))
+          } catch (error) {
+            appendDevLine(id, t('复制失败: {error}', { error: error.message }), 'dev-error')
+          }
+        },
+      },
+    ])
   } catch (error) {
     setDevOutput('dev-timer-output', t('计算失败: {error}', { error: error.message }))
   }
@@ -4029,31 +4666,223 @@ async function devSfr() {
   if (device) params.set('device', device)
   try {
     const data = await api(`/api/sfr/lookup?${params.toString()}`)
-    const lines = [t('来源: {source} ｜ 命中 {count}/{total}', { source: data.source || '—', count: data.count ?? 0, total: data.total ?? 0 })]
-    for (const m of data.matches ?? []) lines.push(JSON.stringify(m))
-    if (!(data.matches ?? []).length) lines.push(t('未找到匹配的 SFR'))
-    setDevOutput('dev-sfr-output', lines.join('\n'))
+    if (data.ok === false) {
+      setDevOutput('dev-sfr-output', t('查询失败: {error}', { error: data.error || '—' }))
+      return
+    }
+    const id = 'dev-sfr-output'
+    const matches = data.matches ?? []
+    clearDevOutput(id)
+    appendDevLine(
+      id,
+      t('来源: {source} ｜ 命中 {count}/{total}', {
+        source: data.source || '—',
+        count: data.count ?? matches.length,
+        total: data.total ?? 0,
+      }),
+    )
+    if (!matches.length) {
+      appendDevLine(id, t('未找到匹配的 SFR'))
+      return
+    }
+    for (const m of matches.slice(0, 60)) {
+      const parts = [
+        {
+          link: true,
+          text: m.name,
+          title: t('点击插入到编辑器'),
+          onClick: () => {
+            insertDevCode(m.name, id, t('插入到编辑器'), t('已插入 {text}', { text: m.name }))
+          },
+        },
+        ` = ${m.address || '—'}`,
+      ]
+      if (m.kind === 'sbit') parts.push(` (${m.base ?? ''}^${m.bit ?? ''})`)
+      parts.push(` · ${m.kind ?? ''}`)
+      appendDevLine(id, parts)
+    }
   } catch (error) {
     setDevOutput('dev-sfr-output', t('查询失败: {error}', { error: error.message }))
   }
 }
 
-async function devPipeline(dryRun) {
-  const mode = $('dev-pipeline-mode').value
-  setDevOutput('dev-pipeline-output', t('流水线运行中…'))
+/** Parse one SSE `data:` frame and hand its JSON payload to `onEvent`. */
+function handlePipelineFrame(frame, onEvent) {
+  for (const rawLine of String(frame).split('\n')) {
+    const line = rawLine.trimStart()
+    if (!line.startsWith('data:')) continue
+    const payload = line.slice(5).trim()
+    if (!payload) continue
+    try {
+      onEvent(JSON.parse(payload))
+    } catch {
+      // ignore malformed frames
+    }
+  }
+}
+
+/** Read an SSE response body to EOF, flushing decoder and buffered tail frames. */
+async function consumePipelineStream(response, onEvent) {
+  if (!response.body?.getReader) {
+    const text = await response.text()
+    const normalized = String(text).replace(/\r\n/g, '\n')
+    for (const frame of normalized.split('\n\n')) handlePipelineFrame(frame, onEvent)
+    return
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  const drain = () => {
+    let index = buffer.indexOf('\n\n')
+    while (index >= 0) {
+      const frame = buffer.slice(0, index)
+      buffer = buffer.slice(index + 2)
+      handlePipelineFrame(frame, onEvent)
+      index = buffer.indexOf('\n\n')
+    }
+  }
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
+    drain()
+  }
+  buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n')
+  drain()
+  if (buffer.trim()) handlePipelineFrame(buffer, onEvent)
+}
+
+/** Render the final pipeline result under the stage rows. */
+function renderPipelineResult(result) {
+  const id = 'dev-pipeline-output'
+  if (!result) {
+    appendDevLine(id, t('流水线未返回结果'), 'dev-error')
+    return
+  }
+  const ok = Boolean(result.ok)
+  appendDevLine(
+    id,
+    t('流水线结果：{status} ｜ dryRun={dryRun} ｜ mode={mode}', {
+      status: ok ? t('通过') : t('失败'),
+      dryRun: result.dryRun ? 'yes' : 'no',
+      mode: result.mode || '—',
+    }),
+    ok ? '' : 'dev-error',
+  )
+  if (result.error) appendDevLine(id, String(result.error), 'dev-error')
+  for (const [name, stage] of Object.entries(result.stages ?? {})) {
+    if (stage?.error) appendDevLine(id, `${name}: ${stage.error}`, 'dev-error')
+  }
+  if (result.reportMarkdown) appendDevLine(id, String(result.reportMarkdown), 'dev-code')
+}
+
+async function devPlugins() {
+  const id = 'dev-plugins-output'
+  setDevOutput(id, t('插件列表加载中…'))
   try {
-    const data = await post('/api/pipeline/run', {
-      mode,
-      dryRun: Boolean(dryRun),
-      skipBuild: Boolean($('dev-pipeline-skip-build')?.checked),
-    })
-    const lines = [`ok=${data.ok} ｜ dryRun=${data.dryRun} ｜ mode=${data.mode ?? mode}`]
-    if (data.error) lines.push(`error: ${data.error}`)
-    if (data.reportMarkdown) lines.push(data.reportMarkdown)
-    else if (data.stages) lines.push(JSON.stringify(data.stages, null, 2))
-    setDevOutput('dev-pipeline-output', lines.join('\n'))
+    const data = await api('/api/plugins')
+    const plugins = data.plugins ?? []
+    const tools = data.tools ?? []
+    clearDevOutput(id)
+    appendDevLine(id, t('插件: {plugins} 个（启用 {active}）｜ 工具: {tools} 个', {
+      plugins: data.counts?.plugins ?? plugins.length,
+      active: data.counts?.active ?? plugins.filter((plugin) => plugin.status === 'active').length,
+      tools: data.counts?.tools ?? tools.length,
+    }))
+    for (const plugin of plugins) {
+      const status = plugin.status || 'unknown'
+      const cls = status === 'active' ? '' : (status === 'disabled' ? 'dev-warn' : 'dev-error')
+      const toolsText = plugin.tools?.length ? `  [${plugin.tools.join(', ')}]` : ''
+      appendDevLine(id, [
+        { text: `${plugin.name} · ${plugin.source || 'builtin'} · ${t('状态: {status}', { status })}` },
+        { text: toolsText },
+      ], cls)
+      if (plugin.description) appendDevLine(id, `  ${plugin.description}`)
+      if (plugin.error) appendDevLine(id, `  ! ${plugin.error}`, 'dev-error')
+      const config = plugin.config ?? {}
+      if (Object.keys(config).length) appendDevLine(id, `  config: ${JSON.stringify(config)}`)
+    }
   } catch (error) {
-    setDevOutput('dev-pipeline-output', t('流水线失败: {error}', { error: error.message }))
+    setDevOutput(id, t('插件列表失败: {error}', { error: error.message }))
+  }
+}
+
+async function devPipeline(dryRun) {
+  const id = 'dev-pipeline-output'
+  const mode = $('dev-pipeline-mode').value
+  const dryButton = $('btn-dev-pipeline-dry')
+  const runButton = $('btn-dev-pipeline-run')
+  if (dryButton) dryButton.disabled = true
+  if (runButton) runButton.disabled = true
+  try {
+    clearDevOutput(id)
+    const statusLabels = {
+      pending: t('等待'),
+      running: t('进行中'),
+      ok: t('成功'),
+      skipped: t('跳过'),
+      failed: t('失败'),
+    }
+    const stageDefs = [
+      { key: 'inspect', label: t('检查工程') },
+      { key: 'build', label: t('编译') },
+      { key: 'artifact', label: t('校验 hex') },
+      { key: 'flash', label: t('烧录') },
+    ]
+    const stageRows = new Map()
+    for (const def of stageDefs) {
+      const row = appendDevLine(id, `[${statusLabels.pending}] ${def.label}`, 'dev-stage')
+      if (row) {
+        row.dataset.status = 'pending'
+        stageRows.set(def.key, { row, label: def.label })
+      }
+    }
+    const updateStage = (stageKey, status, detail) => {
+      const entry = stageRows.get(stageKey)
+      if (!entry) return
+      const normalized = String(status ?? 'pending')
+      entry.row.dataset.status = normalized
+      const label = statusLabels[normalized] ?? normalized
+      entry.row.textContent = `[${label}] ${entry.label}${detail ? ` — ${detail}` : ''}`
+    }
+
+    const response = await fetch('/api/pipeline/run', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+      body: JSON.stringify({
+        mode,
+        dryRun: Boolean(dryRun),
+        skipBuild: Boolean($('dev-pipeline-skip-build')?.checked),
+      }),
+    })
+    const contentType = String(response.headers.get('content-type') ?? '').toLowerCase()
+    if (!contentType.includes('text/event-stream')) {
+      let data = null
+      try {
+        data = await response.json()
+      } catch {
+        data = null
+      }
+      appendDevLine(id, String(data?.error || `HTTP ${response.status}`), 'dev-error')
+      return
+    }
+
+    let result = null
+    const onEvent = (event) => {
+      if (!event || typeof event !== 'object') return
+      if (event.type === 'stage') {
+        updateStage(event.stage, event.status, event.error || event.detail || '')
+      } else if (event.type === 'done') {
+        result = event.result ?? null
+      }
+    }
+    await consumePipelineStream(response, onEvent)
+    renderPipelineResult(result)
+  } catch (error) {
+    appendDevLine(id, t('流水线失败: {error}', { error: error.message }), 'dev-error')
+  } finally {
+    if (dryButton) dryButton.disabled = false
+    if (runButton) runButton.disabled = false
   }
 }
 
@@ -4074,6 +4903,7 @@ async function boot() {
   $('btn-dev-memory').onclick = devMemory
   $('btn-dev-timer').onclick = devTimer
   $('btn-dev-sfr').onclick = devSfr
+  $('btn-dev-plugins').onclick = devPlugins
   $('btn-dev-pipeline-dry').onclick = () => devPipeline(true)
   $('btn-dev-pipeline-run').onclick = () => devPipeline(false)
   document.addEventListener('keydown', (event) => {
@@ -4100,12 +4930,77 @@ async function boot() {
   })
   const settings = await api('/api/settings')
   state.settings = settings
+  applyUiThemeDom(settings.ui?.theme ?? 'dark')
+  applyBackgroundDom(settings.background)
+  const sp = applySplashDom(settings.splash)
+  if (!sp.enabled) hideBootScreen({ immediate: true })
+  refreshLicenseStatus()
+  const _author = ['wang', 'cang', 'xing'].join('')
+  if (typeof console !== 'undefined' && console.info) {
+    console.info(`%c Fixpoint %c Powered by ${_author} `, 'background:#4c8dff;color:#fff;border-radius:4px 0 0 4px;padding:2px 6px;font-weight:700', 'background:#22252b;color:#cfe0ff;border-radius:0 4px 4px 0;padding:2px 6px')
+  }
+  const brandBox = document.querySelector('.toolbar-brand')
+  if (brandBox) {
+    let taps = 0
+    let tapTimer = 0
+    brandBox.addEventListener('click', () => {
+      taps += 1
+      clearTimeout(tapTimer)
+      tapTimer = setTimeout(() => { taps = 0 }, 1600)
+      if (taps >= 5) {
+        taps = 0
+        globalThis.FixpointParticles?.burst?.()
+        const cr = brandBox.querySelector('.credit')
+        if (cr) {
+          const prev = cr.textContent
+          cr.textContent = `✦ Crafted by ${_author}`
+          cr.style.color = 'var(--accent)'
+          setTimeout(() => {
+            cr.textContent = prev || `Powered by ${_author}`
+            cr.style.color = ''
+          }, 3200)
+        }
+      }
+    })
+  }
+  const konami = ['ArrowUp', 'ArrowUp', 'ArrowDown', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ArrowLeft', 'ArrowRight', 'b', 'a']
+  let kIdx = 0
+  document.addEventListener('keydown', (e) => {
+    const tag = (e.target?.tagName || '').toLowerCase()
+    if (tag === 'input' || tag === 'textarea' || e.target?.closest?.('.monaco-editor')) return
+    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key
+    kIdx = key === konami[kIdx] ? kIdx + 1 : (key === konami[0] ? 1 : 0)
+    if (kIdx === konami.length) {
+      kIdx = 0
+      globalThis.FixpointParticles?.burst?.()
+      const cr = document.querySelector('.toolbar-brand .credit')
+      if (cr) {
+        const prev = cr.textContent
+        cr.textContent = `⚡ 0x51 MODE · ${_author}`
+        cr.style.color = 'var(--ok)'
+        setTimeout(() => {
+          cr.textContent = prev || `Powered by ${_author}`
+          cr.style.color = ''
+        }, 4000)
+      }
+    }
+  })
+  const aboutHint = document.querySelector('[data-pane="about"] .hint')
+  if (aboutHint) {
+    aboutHint.style.cursor = 'pointer'
+    aboutHint.addEventListener('dblclick', () => {
+      globalThis.FixpointParticles?.burst?.()
+      aboutHint.textContent = `MOV A, #51H ; Fixpoint · Crafted by ${_author}`
+    })
+  }
   state.ai = settings.ai
   state.chatModels = settings.models ?? []
   state.chatModelId = settings.activeModelId ?? ''
   await setUiLanguage(settings.ui?.language ?? 'zh', { persist: false })
   await startMonaco()
   applyEditorSettings()
+  applyBackgroundDom(saved.background)
+  applySplashDom(saved.splash)
   renderAiChip(settings.ai)
   renderChatModelChip()
   renderInlineChip()
@@ -4123,6 +5018,7 @@ async function boot() {
   }
 
   $('ui-language').onchange = () => setUiLanguage($('ui-language').value)
+  $('btn-theme-toggle').onclick = () => setUiTheme(currentUiTheme() === 'light' ? 'dark' : 'light')
   $('btn-build').onclick = () => build('build')
   $('btn-rebuild').onclick = () => build('rebuild')
   $('btn-send').onclick = send
@@ -4302,7 +5198,74 @@ async function boot() {
     else $('np-status').textContent = result.error
   }
   $('btn-settings-save').onclick = saveSettings
-  $('btn-settings-close').onclick = () => $('settings').classList.add('hidden')
+  $('btn-settings-close').onclick = () => {
+    $('settings').classList.add('hidden')
+    applyBackgroundDom(state.settings?.background)
+  }
+  const previewBg = () => {
+    syncBackgroundFormLabels()
+    applyBackgroundDom(readBackgroundForm())
+  }
+  for (const id of ['bg-mode', 'bg-glass-opacity', 'bg-grid-opacity', 'bg-image-dim', 'bg-image-blur']) {
+    $(id)?.addEventListener('input', previewBg)
+    $(id)?.addEventListener('change', previewBg)
+  }
+  $('btn-bg-pick')?.addEventListener('click', () => $('bg-image-file')?.click())
+  $('btn-bg-clear')?.addEventListener('click', () => {
+    bgDraftImage = ''
+    if ($('bg-image-file')) $('bg-image-file').value = ''
+    previewBg()
+  })
+  $('bg-image-file')?.addEventListener('change', (e) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    if (file.size > 5 * 1024 * 1024) {
+      $('settings-status').textContent = t('图片不能超过 5 MB')
+      return
+    }
+    const reader = new FileReader()
+    reader.onload = () => {
+      bgDraftImage = String(reader.result || '')
+      if ($('bg-mode')) $('bg-mode').value = 'image'
+      previewBg()
+    }
+    reader.readAsDataURL(file)
+  })
+  $('splash-duration')?.addEventListener('input', () => {
+    if ($('splash-duration-val')) $('splash-duration-val').textContent = `${$('splash-duration').value}ms`
+  })
+  $('btn-splash-preview')?.addEventListener('click', previewSplash)
+  $('license-chip')?.addEventListener('click', async () => {
+    await openSettings()
+    const tab = document.querySelector('.settings-tabs .tab[data-tab="license"]')
+    if (tab) tab.click()
+  })
+  $('btn-lic-copy')?.addEventListener('click', async () => {
+    const val = $('lic-machine-id')?.value
+    if (!val) return
+    await copyText(val)
+    if ($('lic-msg')) $('lic-msg').textContent = t('已复制设备码')
+  })
+  $('btn-lic-activate')?.addEventListener('click', async () => {
+    const token = $('lic-token')?.value?.trim() || ''
+    if (!token) {
+      if ($('lic-msg')) $('lic-msg').textContent = t('请先粘贴授权码')
+      return
+    }
+    try {
+      await post('/api/license/activate', { token })
+      if ($('lic-msg')) $('lic-msg').textContent = t('授权激活成功')
+      await refreshLicenseStatus()
+    } catch (err) {
+      if ($('lic-msg')) $('lic-msg').textContent = err.message
+    }
+  })
+  $('btn-lic-clear')?.addEventListener('click', async () => {
+    await post('/api/license/clear', {})
+    if ($('lic-token')) $('lic-token').value = ''
+    if ($('lic-msg')) $('lic-msg').textContent = t('已清除本地授权')
+    await refreshLicenseStatus()
+  })
   $('btn-ai-test').onclick = testAi
   $('btn-ai-clear').onclick = clearAiKey
   // Multi-model list: switch between entries, add a new one, delete the current one.
@@ -4422,4 +5385,60 @@ async function boot() {
   startSync()
 }
 
-boot().catch((error) => appendMessage('err', t('启动失败'), error.message))
+/* ---------- startup splash ---------- */
+
+const BOOT_SPLASH_MIN_MS = 700
+let bootSplashHiding = false
+let bootSplashShownAt = typeof performance !== 'undefined' ? performance.now() : 0
+let bootSplashFallback = 0
+let bootSplashKeyHandler = null
+
+/** Fade out the boot overlay once the app is ready (or when skipped). */
+function hideBootScreen({ skipMin = false, immediate = false } = {}) {
+  if (bootSplashHiding) return
+  const screen = $('boot-screen')
+  if (!screen) return
+  bootSplashHiding = true
+  clearTimeout(bootSplashFallback)
+  if (bootSplashKeyHandler) document.removeEventListener('keydown', bootSplashKeyHandler, true)
+  const reduce = Boolean(globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+  const elapsed = typeof performance !== 'undefined' ? performance.now() - bootSplashShownAt : BOOT_SPLASH_MIN_MS
+  const wait = skipMin || reduce ? 0 : Math.max(0, bootSplashMinMs - elapsed)
+  const finish = () => {
+    screen.classList.add('hidden')
+    screen.setAttribute('aria-hidden', 'true')
+  }
+  const leave = () => {
+    if (immediate || reduce) {
+      finish()
+      return
+    }
+    screen.classList.add('leaving')
+    setTimeout(finish, 400)
+  }
+  if (wait > 0) setTimeout(leave, wait)
+  else leave()
+}
+
+function initBootSplash() {
+  const screen = $('boot-screen')
+  if (!screen) return
+  bootSplashShownAt = typeof performance !== 'undefined' ? performance.now() : 0
+  // A stalled boot must never leave the window covered forever.
+  bootSplashFallback = setTimeout(() => hideBootScreen({ skipMin: true, immediate: true }), 8000)
+  screen.addEventListener('click', () => hideBootScreen({ skipMin: true }))
+  bootSplashKeyHandler = (event) => {
+    if (event.key !== 'Escape' && event.key !== 'Enter' && event.key !== ' ') return
+    event.preventDefault()
+    hideBootScreen({ skipMin: true })
+  }
+  document.addEventListener('keydown', bootSplashKeyHandler, true)
+}
+
+initBootSplash()
+boot()
+  .then(() => hideBootScreen())
+  .catch((error) => {
+    appendMessage('err', t('启动失败'), error.message)
+    hideBootScreen({ immediate: true })
+  })

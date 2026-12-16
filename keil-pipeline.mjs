@@ -104,14 +104,31 @@ export async function runBuildFlashPipeline({
   dryRun = true,
   skipBuild = false,
   run = makeNodeRunner(),
+  send,
 } = {}) {
   const cleanMode = String(mode ?? '').trim();
   const cleanProject = String(project ?? '').trim();
   const cleanFile = String(filePath ?? '').trim();
 
+  // Progress events for SSE clients; listener errors must never affect the pipeline.
+  const emit = (event) => {
+    if (typeof send !== 'function') return;
+    try {
+      send(event);
+    } catch {
+      // ignore listener errors
+    }
+  };
+
   // (a) Inspect project
   let inspectStage = { ok: false, project: cleanProject, error: 'no project provided' };
   let projectInfo = null;
+  emit({
+    type: 'stage',
+    stage: 'inspect',
+    status: 'running',
+    detail: cleanProject ? `project: ${cleanProject}` : cleanFile ? `file: ${cleanFile}` : 'no project',
+  });
   if (cleanProject) {
     try {
       projectInfo = await readProjectInfo(cleanProject);
@@ -140,16 +157,31 @@ export async function runBuildFlashPipeline({
       sourceCount: 0,
     };
   }
+  if (inspectStage.ok) {
+    emit({
+      type: 'stage',
+      stage: 'inspect',
+      status: 'ok',
+      detail: `device: ${inspectStage.device || '(unknown)'}, sources: ${inspectStage.sourceCount}`,
+    });
+  } else {
+    emit({ type: 'stage', stage: 'inspect', status: 'failed', error: String(inspectStage.error || 'inspect failed') });
+  }
 
   // (a2) Optional build
   let buildStage;
   if (dryRun) {
     buildStage = { ok: true, status: 'skipped', reason: 'dry-run' };
+    emit({ type: 'stage', stage: 'build', status: 'skipped', detail: 'dry-run' });
   } else if (skipBuild || !cleanProject) {
-    buildStage = { ok: true, status: 'skipped', reason: skipBuild ? 'skipBuild' : 'no-project' };
+    const reason = skipBuild ? 'skipBuild' : 'no-project';
+    buildStage = { ok: true, status: 'skipped', reason };
+    emit({ type: 'stage', stage: 'build', status: 'skipped', detail: reason });
   } else if (!inspectStage.ok) {
     buildStage = { ok: false, status: 'failed', error: inspectStage.error };
+    emit({ type: 'stage', stage: 'build', status: 'failed', error: String(inspectStage.error || 'inspect failed') });
   } else {
+    emit({ type: 'stage', stage: 'build', status: 'running', detail: cleanProject });
     try {
       const buildRes = await buildProject(run, { project: cleanProject });
       buildStage = {
@@ -158,8 +190,19 @@ export async function runBuildFlashPipeline({
         exitCode: buildRes?.exitCode ?? null,
         error: buildRes?.ok ? '' : (buildRes?.error || 'build failed'),
       };
+      if (buildStage.ok) {
+        emit({
+          type: 'stage',
+          stage: 'build',
+          status: 'ok',
+          detail: `exitCode: ${buildStage.exitCode ?? 0}`,
+        });
+      } else {
+        emit({ type: 'stage', stage: 'build', status: 'failed', error: String(buildStage.error || 'build failed') });
+      }
     } catch (err) {
       buildStage = { ok: false, status: 'failed', error: err.message };
+      emit({ type: 'stage', stage: 'build', status: 'failed', error: String(err.message || 'build failed') });
     }
   }
 
@@ -180,8 +223,26 @@ export async function runBuildFlashPipeline({
       artifactStage.sha256 = createHash('sha256').update(buf).digest('hex').toUpperCase();
     }
   }
+  if (artifactStage.exists) {
+    emit({ type: 'stage', stage: 'artifact', status: 'ok', detail: `${artifactStage.bytes} B` });
+  } else if (dryRun) {
+    emit({
+      type: 'stage',
+      stage: 'artifact',
+      status: 'skipped',
+      detail: resolvedHex ? `not found: ${resolvedHex}` : 'not found: missing firmware path',
+    });
+  } else {
+    emit({
+      type: 'stage',
+      stage: 'artifact',
+      status: 'failed',
+      error: resolvedHex ? `artifact not found: ${resolvedHex}` : 'missing firmware path',
+    });
+  }
 
   // (c) Flash preparation / execution
+  emit({ type: 'stage', stage: 'flash', status: 'running', detail: cleanMode ? `mode: ${cleanMode}` : 'no mode' });
   const flasherDir = resolvePipelineFlasherDir(overrideDir);
   let flashStage;
   if (!cleanMode) {
@@ -218,6 +279,17 @@ export async function runBuildFlashPipeline({
       preview: outcome.preview ?? null,
       error: outcome.ok ? '' : (outcome.error || 'flash failed'),
     };
+  }
+  if (flashStage.ok) {
+    const args = flashStage.preview?.args;
+    emit({
+      type: 'stage',
+      stage: 'flash',
+      status: 'ok',
+      detail: dryRun ? 'dry-run' : (Array.isArray(args) ? args.join(' ') : 'ok'),
+    });
+  } else {
+    emit({ type: 'stage', stage: 'flash', status: 'failed', error: String(flashStage.error || 'flash failed') });
   }
 
   const ok = inspectStage.ok && buildStage.ok && flashStage.ok && (dryRun || artifactStage.exists);

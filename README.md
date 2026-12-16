@@ -27,7 +27,40 @@
 - **文件与工程命令**：新建文件（按扩展名填骨架）、打开任意文件、新建工程（生成 `.uvproj` + `main.c` + 从你本机拷 `STARTUP.A51`）、另存为、关闭文件
 - **跟随外部改动**：别的编辑器/git 改了文件会自动读入；**你有未保存修改时只提示冲突、绝不覆盖**
 - **Token 用量与花费**：分角色计量、有符号增量、按价格表估算
+- **插件系统（DSH / Cordis 风格）**：插件 = 带 `name / inject / Config / apply` 的 ESM 模块，通过 `ctx.tools.register` 注册统一工具；内置 6 个插件（编译器、C51 lint、内存映射、定时器、SFR 速查、流水线）共 7 个工具，`GET /api/plugins` / `/api/tools`，`POST /api/tools/call`；配置声明与校验、禁用与错误回滚、外部插件 opt-in（见下）
 - **备份**：写文件前自动备份，备份目录可自定义（允许放在工程之外）
+
+## 插件系统（DSH / Cordis 风格）
+
+插件是普通 ESM 模块（或对象），形状参考 DeepSeek Harness / Cordis：
+
+```js
+export const name = 'my-plugin'          // kebab-case，全局唯一
+export const description = '...'
+export const inject = ['tools']          // 缺服务时不激活并报错
+export const Config = {                  // 声明式配置（默认值/类型/说明 → config catalog）
+  maxItems: { type: 'integer', default: 10, min: 1, description: '...' },
+}
+export function apply(ctx, config) {     // 同步 apply
+  ctx.tools.register({
+    name: 'my_tool',                     // 工具名用 snake_case
+    description: '...',
+    parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'], additionalProperties: false },
+    execute: async (args) => ({ ok: true }),
+  })
+  ctx.effect(() => { /* 卸载清理 */ })
+}
+```
+
+约定与边界（`keil-plugin-host.mjs`，零依赖）：
+
+- **单类型 JSON Schema**：`type` 只能是单个字符串，不支持 `["string","null"]` 这类联合数组（沿用 `@deepseek-ai/dsh-tools` 的限制；可空字段用 `""` 或省略 `required` 表示）。
+- **配置与错误隔离**：`settings.plugins.config[插件名]` 覆盖 `Config` 默认值；未知键/类型错误会让该插件 `status:"error"` 并列在 `/api/plugins`，不影响其他插件；`apply` 抛错或注册重复工具时自动回滚已注册工具。
+- **停用**：`settings.plugins.disabled: ["keil-pipeline"]`。
+- **外部插件默认关闭**：`settings.plugins.loadExternal: true` 时才加载 `~/.keil-ai/plugins/*.mjs`（及 `plugins.dirs`）；**不会自动扫描工程目录**（打开别人的 `.uvproj` 不应执行任意 JS）。
+- **HTTP 接口**：`GET /api/plugins`（插件状态、配置值、`configSchema`、工具目录）、`GET /api/tools?plugin=`、`POST /api/tools/call` `{ "name": "keil_lint_c51", "args": { "source": "..." } }`。改 `settings.plugins` 后下一次请求自动重建宿主。
+- **内置插件**（`keil-builtin-plugins.mjs`）：`keil-build`（`keil_build` / `keil_doctor`，与 `dsh-plugin-keil`、`mcp-server-keil` 同名同契约）、`keil-c51-lint`、`keil-memory-map`、`keil-timer-calc`、`keil-sfr-lookup`、`keil-pipeline`。devtools 弹窗的「插件与工具 → 查看」直接展示宿主目录。
+- **打包注意**：新增共享模块必须加入 `tools/package.mjs` 的 `ENGINES`（`keil-plugin-host.mjs`、`keil-builtin-plugins.mjs` 已加入）。
 
 ## 目录结构
 
@@ -37,7 +70,7 @@ keil-ide/            桌面应用（Electron 壳 + HTTP 宿主 + 前端）
   skills/            内置技能
   prompts.json       内置预设提示词（种子）
   verify/            验收脚本（可与真实工具链联动；截图不入库）
-keil-*.mjs           与界面无关的引擎模块（编译/符号/补全/技能/计量/器件库/工作区…）
+keil-*.mjs           与界面无关的引擎模块（编译/符号/补全/技能/计量/器件库/工作区/插件宿主…）
 tools/               打包、图标、安装包构建脚本
 demo/                一个可直接编译的示例工程
 assets/              图标

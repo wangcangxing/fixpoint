@@ -30,9 +30,24 @@ test('exactly one language selector exists and i18n loads before app', () => {
 })
 
 test('settings defaults and persistence include ui.language', () => {
-  assert.match(server, /ui\s*:\s*\{\s*language\s*:\s*['"]zh['"]\s*\}/)
+  assert.match(server, /ui\s*:\s*\{\s*language\s*:\s*['"]zh['"]\s*,\s*theme\s*:\s*['"]dark['"]\s*\}/)
   assert.match(app, /state\.settings\.ui\s*=\s*\{\s*\.\.\.\(state\.settings\.ui\s*\?\?\s*\{\}\),\s*language\s*:/)
   assert.match(app, /post\(['"]\/api\/settings['"],\s*\{\s*ui\s*:\s*\{\s*language\s*:/)
+})
+
+test('theme defaults, toggle button and Monaco theme switching are wired', () => {
+  assert.equal(attributes(html, 'id').filter((id) => id === 'btn-theme-toggle').length, 1)
+  assert.match(html, /<button\b[^>]*\bid\s*=\s*["']btn-theme-toggle["'][^>]*>/i)
+  assert.match(server, /ui\s*:\s*\{\s*language\s*:\s*['"]zh['"]\s*,\s*theme\s*:\s*['"]dark['"]\s*\}/)
+  assert.match(server, /settings\.ui\?\.theme\s*!==\s*['"]light['"]\s*&&\s*settings\.ui\?\.theme\s*!==\s*['"]dark['"]/)
+  assert.match(app, /async\s+function\s+setUiTheme\s*\(/)
+  assert.match(app, /btn-theme-toggle['"]\)\.onclick\s*=/)
+  assert.match(app, /document\.documentElement\.dataset\.theme\s*=/)
+  assert.match(app, /theme\s*:\s*monacoThemeName\(currentUiTheme\(\)\)/)
+  assert.match(app, /setTheme\(monacoThemeName\(applied\)\)/)
+  assert.match(app, /defineTheme\(['"]fixpoint-dark['"],\s*\{\s*base:\s*['"]vs-dark['"]/)
+  assert.match(app, /defineTheme\(['"]fixpoint-light['"],\s*\{\s*base:\s*['"]vs['"]/)
+  assert.match(app, /ui\s*:\s*\{\s*language\s*:[^\n]*theme\s*:\s*currentUiTheme\(\)/)
 })
 
 test('English layout rules and visible keyboard focus styles exist', () => {

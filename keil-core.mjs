@@ -203,13 +203,28 @@ export async function resolveUv4(run, configured, signal) {
  */
 export async function inspectToolchain(run, configured, signal) {
   const { uv4, source, tried } = await resolveUv4(run, configured, signal)
-  const c51Path = await readRegSz(run, C51_REG_KEY, 'Path', signal)
+  let c51Path = await readRegSz(run, C51_REG_KEY, 'Path', signal)
   const c51Version = await readRegSz(run, C51_REG_KEY, 'Version', signal)
+  const isDir = (path) => stat(path).then((info) => info.isDirectory()).catch(() => false)
+  // Registry reads can be blocked in locked-down environments (reg.exe denied).
+  // The standard layout is <root>\UV4\UV4.exe beside <root>\C51, so derive the
+  // install root from a resolved UV4.exe instead of reporting nothing.
+  if (!c51Path && uv4) {
+    const derived = join(dirname(uv4), '..', 'C51')
+    if (await isDir(derived)) c51Path = derived
+  }
+  const explicitInclude = String(process.env.KEIL_C51_INC ?? '').trim()
+  let c51Root = explicitInclude && (await isDir(explicitInclude)) ? explicitInclude : ''
+  if (!c51Root && c51Path) {
+    const candidate = join(c51Path, 'INC')
+    if (await isDir(candidate)) c51Root = candidate
+  }
   return {
     uv4Path: uv4 ?? '',
     uv4Source: source ?? '',
     c51Path: c51Path ?? '',
     c51Version: c51Version ?? '',
+    c51Root,
     tried,
     status: uv4 ? 'ok' : 'uv4-not-found',
   }
