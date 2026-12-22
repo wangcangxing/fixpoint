@@ -17,7 +17,7 @@
  */
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { createReadStream } from 'node:fs'
+import { createReadStream, readFileSync } from 'node:fs'
 import { mkdir, copyFile, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
@@ -29,6 +29,7 @@ import {
   makeNodeRunner,
   readProjectInfo,
 } from '../keil-core.mjs'
+import { compileProject, inspectAllCompilers } from '../keil-compiler.mjs'
 import { buildSymbolIndex, resolveC51IncludeDir } from '../keil-symbols.mjs'
 import {
   deviceBrief,
@@ -39,6 +40,7 @@ import {
   readDeviceHeader,
 } from '../keil-devices.mjs'
 import { DEFAULT_STOPS, CompletionLruCache, decideMultiline, postprocessCompletion, truncateByTokens } from '../keil-completion.mjs'
+import { shouldDisableCompletion } from '../keil-completion-ignore.mjs'
 import { clearLicenseFile, getMachineId, readLicenseFile, verifyLicense, writeLicenseFile } from '../keil-license.mjs'
 import { completionPlans, isRetryableStatus, parseCompletionPayload, requestBodyForPlan } from '../keil-fim.mjs'
 import {
@@ -55,20 +57,51 @@ import { handleFlashRoute } from './routes/flash-routes.mjs'
 import { handleDeviceRoute } from './routes/device-routes.mjs'
 import { handleSkillsRoute } from './routes/skills-routes.mjs'
 import { handlePluginsRoute } from './routes/plugins-routes.mjs'
+import { handleDebugRoute } from './routes/debug-routes.mjs'
+import { handleSerialRoute } from './routes/serial-routes.mjs'
+import { handleDiscoveryRoute } from './routes/discovery-routes.mjs'
+import { handleUpdaterRoute } from './routes/updater-routes.mjs'
+import { handleSearchRoute } from './routes/search-routes.mjs'
+import { handleProjectRoute } from './routes/project-routes.mjs'
+import { handleProteusRoute } from './routes/proteus-routes.mjs'
+import { normalizeProjectKey, readTargetOptions } from '../keil-project-ops.mjs'
 import { createPluginHost, loadExternalPlugins } from '../keil-plugin-host.mjs'
 import { BUILTIN_PLUGINS } from '../keil-builtin-plugins.mjs'
 import { DEFAULT_DEVICE, c51ProjectXml, parseWorkspace, starterSource, workspaceXml } from '../keil-project.mjs'
 import { createChatHistoryStore } from '../keil-chat-history.mjs'
 import { createSettingsStore } from '../keil-settings-store.mjs'
+import {
+  createCredentialsStore,
+  defaultCredentialsPath,
+  migrateAndLoadCredentials,
+  saveCredentialsPatch,
+} from '../keil-credentials.mjs'
+import { validateDiscoveryUrl } from '../keil-discovery-index.mjs'
+import { createUvscClient } from '../keil-uvsc.mjs'
+import { createSerialMonitor, getSerialStatus } from '../keil-serial-monitor.mjs'
+import { captureSerialWindow } from '../keil-serial-capture.mjs'
+import { createPipelineHistory } from '../keil-pipeline-history.mjs'
+import { discoverProteus } from '../keil-proteus.mjs'
+import { discoverProteusBridge, inspectProteusViaBridge, startProteusAuto } from '../keil-proteus-bridge.mjs'
+import { createUpdaterManager, validateUpdaterFeedUrl } from '../keil-updater.mjs'
 import { runAgent } from '../keil-agent.mjs'
 import { buildCompletionContext } from '../keil-completion-context.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
+const APP_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'))
+    return String(pkg?.version ?? '0.2.8')
+  } catch {
+    return '0.2.8'
+  }
+})()
 const PUBLIC_DIR = join(here, 'public')
 const MONACO_DIR = join(here, 'node_modules', 'monaco-editor', 'min', 'vs')
 // A packaged app cannot write into its own asar, so the desktop shell points this
 // at the user's data folder (see electron-main.mjs).
 const SETTINGS_PATH = process.env.KEIL_IDE_SETTINGS || join(here, 'settings.json')
+const CREDENTIALS_PATH = defaultCredentialsPath(SETTINGS_PATH)
 const LICENSE_PATH = process.env.KEIL_IDE_LICENSE || join(dirname(SETTINGS_PATH), 'license.lic')
 const PORT = Number(process.env.KEIL_IDE_PORT ?? 4870)
 const HOST = '127.0.0.1'
@@ -266,6 +299,8 @@ const DEFAULT_SETTINGS = {
   ui: { language: 'zh', theme: 'dark' },
   splash: { enabled: true, style: 'circuit', title: 'Fixpoint', subtitle: '正在启动…', durationMs: 700, accentColor: '' },
   background: { mode: 'particles', image: '', glassOpacity: 0.72, gridOpacity: 0.1, imageDim: 0.35, imageBlur: 0 },
+  // Proteus virtual simulation bridge (proteus-bridge CLI); empty paths = auto-discover.
+  proteus: { pdsPath: '', bridgeDir: '' },
   // DSH/Cordis-style plugin host: built-in tools can be disabled, their declared
   // Config fields overridden, and external .mjs plugins loaded only when opted in.
   plugins: { disabled: [], config: {}, loadExternal: false, dirs: [] },
@@ -315,6 +350,7 @@ const DEFAULT_SETTINGS = {
       // and the whole answer hides in `reasoning_content`.
       disableThinking: true,
       stop: ['\n\n', '```'],
+      disableInFiles: [],
     },
   },
   // Editor preferences: pushed into Monaco right after saving.
@@ -333,6 +369,25 @@ const DEFAULT_SETTINGS = {
     descriptionMaxLength: 500,
     sharedDsh: false,
     autoInject: true,
+  },
+  // Static JSON discovery index subscriptions for external skills, device packs, and plugins.
+  discovery: {
+    indexes: [],
+  },
+  // Compiler backend selection (`keil` | `sdcc` | `auto`) + SDCC options.
+  compiler: {
+    backend: 'keil',
+    sdccPath: '',
+    model: 'small',
+  },
+  // Per-project compiler backend overrides (`{ [normalizeProjectKey(project)]: 'keil' | 'sdcc' | 'auto' }`).
+  projectCompilers: {},
+  // Auto-updater preferences (`electron-updater` wrapper).
+  updater: {
+    enabled: false,
+    autoDownload: false,
+    channel: 'latest',
+    feedUrl: '',
   },
   // Backups before every write. `dir` empty = "<project>/.backups". The backup
   // folder is its OWN write root: it may deliberately live outside the project.
@@ -362,6 +417,48 @@ const DEFAULT_SETTINGS = {
 }
 
 const settingsStore = createSettingsStore({ file: SETTINGS_PATH, defaults: DEFAULT_SETTINGS })
+const credentialsStore = createCredentialsStore({ file: CREDENTIALS_PATH })
+
+let settingsTail = Promise.resolve()
+function enqueueSettings(operation) {
+  const result = settingsTail.then(operation, operation)
+  settingsTail = result.then(() => undefined, () => undefined)
+  return result
+}
+
+const uvscClient = createUvscClient()
+const serialMonitor = createSerialMonitor()
+const pipelineHistory = createPipelineHistory({
+  dir: process.env.KEIL_IDE_SETTINGS ? join(dirname(SETTINGS_PATH), 'pipeline-runs') : undefined,
+})
+let updaterManager = createUpdaterManager({
+  currentVersion: APP_VERSION,
+  isPackaged: false,
+  config: DEFAULT_SETTINGS.updater,
+})
+let latestSettings = structuredClone(DEFAULT_SETTINGS)
+
+export function initUpdater({ isPackaged = false, currentVersion = APP_VERSION } = {}) {
+  try {
+    updaterManager?.dispose?.()
+  } catch {
+    // best-effort teardown
+  }
+  updaterManager = createUpdaterManager({
+    currentVersion: currentVersion || APP_VERSION,
+    isPackaged: Boolean(isPackaged),
+    config: latestSettings?.updater ?? DEFAULT_SETTINGS.updater,
+  })
+  return updaterManager
+}
+
+export function disposeUpdater() {
+  try {
+    updaterManager?.dispose?.()
+  } catch {
+    // best-effort teardown
+  }
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -386,22 +483,86 @@ const MIME = {
  * hidden) but the file is NOT rewritten here — an unplugged network drive must not
  * erase the user's history on a read. The next real save persists the cleaned list.
  */
-async function loadSettings() {
-  let { settings } = await settingsStore.load()
-  const exists = async (value) => Boolean(value) && Boolean(await statOrNull(String(value)))
-  if (settings.project && !(await exists(settings.project))) {
-    settings = { ...settings, project: '' }
+const kCleanedProjectMeta = Symbol('cleanedProjectMeta')
+
+class SettingsHttpError extends Error {
+  constructor(status, message) {
+    super(message)
+    this.status = status
   }
-  if (Array.isArray(settings.recent)) {
-    const kept = []
-    for (const entry of settings.recent) {
-      if (await exists(entry)) kept.push(entry)
+}
+
+function normalizeDisableInFiles(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((entry) => String(entry ?? '').trim()).filter(Boolean)
+  }
+  if (typeof raw === 'string') {
+    return raw.split(/\r?\n|,/).map((entry) => entry.trim()).filter(Boolean)
+  }
+  return []
+}
+
+function normalizeCompilerSettings(raw, base = DEFAULT_SETTINGS.compiler) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const def = base && typeof base === 'object' ? base : DEFAULT_SETTINGS.compiler
+  const backendRaw = String(src.backend ?? def.backend ?? 'keil').trim().toLowerCase()
+  const modelRaw = String(src.model ?? def.model ?? 'small').trim().toLowerCase()
+  return {
+    backend: ['keil', 'sdcc', 'auto'].includes(backendRaw) ? backendRaw : 'keil',
+    sdccPath: typeof src.sdccPath === 'string' ? src.sdccPath.trim() : String(def.sdccPath ?? ''),
+    model: ['small', 'medium', 'large', 'huge'].includes(modelRaw) ? modelRaw : 'small',
+  }
+}
+
+const VALID_COMPILER_BACKENDS = new Set(['keil', 'sdcc', 'auto'])
+function normalizeProjectCompilers(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out = {}
+  for (const [rawKey, rawBackend] of Object.entries(raw)) {
+    const key = normalizeProjectKey(rawKey)
+    const backend = String(rawBackend ?? '').trim().toLowerCase()
+    if (key && VALID_COMPILER_BACKENDS.has(backend)) {
+      out[key] = backend
     }
-    if (kept.length !== settings.recent.length) settings = { ...settings, recent: kept }
   }
-  if (settings.ui?.language !== 'en' && settings.ui?.language !== 'zh') {
-    settings = { ...settings, ui: { ...(settings.ui ?? {}), language: 'zh' } }
+  return out
+}
+
+function normalizeDiscoverySettings(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const rawIndexes = Array.isArray(src.indexes) ? src.indexes : []
+  const indexes = []
+  for (const entry of rawIndexes) {
+    if (typeof entry === 'string') {
+      const check = validateDiscoveryUrl(entry)
+      if (check.ok) indexes.push({ name: '', url: check.url, enabled: true })
+    } else if (entry && typeof entry === 'object') {
+      const check = validateDiscoveryUrl(entry.url)
+      if (check.ok) {
+        indexes.push({
+          name: String(entry.name ?? '').trim(),
+          url: check.url,
+          enabled: entry.enabled !== false,
+        })
+      }
+    }
   }
+  return { indexes }
+}
+
+function normalizeUpdaterSettings(raw, base = DEFAULT_SETTINGS.updater) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const def = base && typeof base === 'object' ? base : DEFAULT_SETTINGS.updater
+  const feedCheck = validateUpdaterFeedUrl(src.feedUrl !== undefined ? src.feedUrl : def.feedUrl)
+  const channelRaw = typeof src.channel === 'string' ? src.channel.trim() : String(def.channel ?? 'latest')
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : def.enabled === true,
+    autoDownload: typeof src.autoDownload === 'boolean' ? src.autoDownload : def.autoDownload === true,
+    channel: /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(channelRaw) ? channelRaw : 'latest',
+    feedUrl: feedCheck.ok ? feedCheck.url : '',
+  }
+}
+
 const BG_MODES = new Set(['particles', 'grid', 'solid', 'image'])
 const clampNum = (v, min, max, fallback) => {
   const n = Number(v)
@@ -444,6 +605,11 @@ function normalizeSplash(raw, base = DEFAULT_SETTINGS.splash) {
   }
 }
 
+function normalizeSettingsShape(rawSettings) {
+  let settings = rawSettings
+  if (settings.ui?.language !== 'en' && settings.ui?.language !== 'zh') {
+    settings = { ...settings, ui: { ...(settings.ui ?? {}), language: 'zh' } }
+  }
   if (settings.ui?.theme !== 'light' && settings.ui?.theme !== 'dark') {
     settings = { ...settings, ui: { ...(settings.ui ?? {}), theme: 'dark' } }
   }
@@ -451,6 +617,17 @@ function normalizeSplash(raw, base = DEFAULT_SETTINGS.splash) {
     ...settings,
     splash: normalizeSplash(settings.splash),
     background: normalizeBackground(settings.background),
+    discovery: normalizeDiscoverySettings(settings.discovery),
+    compiler: normalizeCompilerSettings(settings.compiler),
+    projectCompilers: normalizeProjectCompilers(settings.projectCompilers),
+    updater: normalizeUpdaterSettings(settings.updater),
+    ai: {
+      ...(settings.ai ?? {}),
+      inline: {
+        ...(settings.ai?.inline ?? {}),
+        disableInFiles: normalizeDisableInFiles(settings.ai?.inline?.disableInFiles),
+      },
+    },
   }
   if (!settings.plugins || typeof settings.plugins !== 'object' || Array.isArray(settings.plugins)) {
     settings = { ...settings, plugins: structuredClone(DEFAULT_SETTINGS.plugins) }
@@ -470,6 +647,52 @@ function normalizeSplash(raw, base = DEFAULT_SETTINGS.splash) {
   return settings
 }
 
+/**
+ * Read settings, creating the file from the defaults on first use.
+ *
+ * Paths in it are machine-specific: published builds used to seed the author's own
+ * project, so a fresh install on someone else's PC tried to open a file that is not
+ * there. A missing project is dropped in memory (and stale `recent` entries are
+ * hidden) but the file is NOT rewritten here — an unplugged network drive must not
+ * erase the user's history on a read. The next real save persists the cleaned list.
+ */
+async function loadSettings() {
+  let { settings } = await migrateAndLoadCredentials({
+    settingsStore,
+    credentialsStore,
+    enqueue: enqueueSettings,
+  })
+  const exists = async (value) => Boolean(value) && Boolean(await statOrNull(String(value)))
+  let projectDropped = false
+  let droppedProject = ''
+  let recentDropped = false
+  const droppedRecent = new Set()
+  if (settings.project && !(await exists(settings.project))) {
+    droppedProject = settings.project
+    settings = { ...settings, project: '' }
+    projectDropped = true
+  }
+  if (Array.isArray(settings.recent)) {
+    const kept = []
+    for (const entry of settings.recent) {
+      if (await exists(entry)) kept.push(entry)
+      else droppedRecent.add(entry)
+    }
+    if (kept.length !== settings.recent.length) {
+      settings = { ...settings, recent: kept }
+      recentDropped = true
+    }
+  }
+  settings = normalizeSettingsShape(settings)
+  Object.defineProperty(settings, kCleanedProjectMeta, {
+    value: { projectDropped, droppedProject, recentDropped, droppedRecent },
+    enumerable: false,
+  })
+  latestSettings = settings
+  updaterManager.configure(settings.updater)
+  return settings
+}
+
 /* ---------- plugin host (lazy, rebuilt when settings.plugins changes) ---------- */
 
 let pluginHost = null
@@ -477,6 +700,7 @@ let pluginHostKey = ''
 
 /** Build (or reuse) the plugin host for the current settings.plugins snapshot. */
 async function getPluginHost(settings) {
+  if (settings) latestSettings = settings
   const cfg = settings?.plugins ?? {}
   const key = JSON.stringify({
     disabled: cfg.disabled ?? [],
@@ -500,6 +724,147 @@ async function getPluginHost(settings) {
     plugins: [...BUILTIN_PLUGINS, ...external.entries],
     config: cfg.config ?? {},
     disabled: cfg.disabled ?? [],
+    services: {
+      workspace: {
+        getContext: async () => {
+          const current = latestSettings ?? {}
+          const project = String(current.project ?? '').trim()
+          const backup =
+            current.backup && typeof current.backup === 'object'
+              ? { enabled: current.backup.enabled !== false, dir: String(current.backup.dir ?? '').trim() }
+              : { enabled: true, dir: '' }
+          if (!project) return { project: '', projectDir: '', readRoots: [], backup }
+          const info = await readProjectInfo(project).catch(() => undefined)
+          const projectDir = info?.projectDir || dirname(project)
+          const roots = info ? await readRoots(info).catch(() => [projectDir]) : [projectDir]
+          return { project, projectDir, readRoots: roots, backup }
+        },
+      },
+      debug: {
+        getClient: () => uvscClient,
+      },
+      serial: {
+        capture: async (opts = {}) => captureSerialWindow({ monitor: serialMonitor, ...opts }),
+        status: async () => {
+          const status = await getSerialStatus({ run, session: serialMonitor })
+          return {
+            ...status,
+            busyFlash: Boolean(activeFlash),
+            canOpen: !activeFlash && !status.connected,
+          }
+        },
+        open: async ({ port, baudRate } = {}) => {
+          if (activeFlash) {
+            throw new Error('已有烧录任务在运行，请先等待完成或取消后再打开串口监控')
+          }
+          const snap = await serialMonitor.open({ port, baudRate: baudRate ?? 115200 })
+          return { ok: true, connected: snap.connected, port: snap.port, baudRate: snap.baudRate }
+        },
+        close: async () => {
+          const snap = await serialMonitor.close()
+          return { ok: true, connected: snap.connected, port: snap.port, baudRate: snap.baudRate }
+        },
+        send: async ({ text, appendNewline } = {}) =>
+          serialMonitor.send({ text, appendNewline }),
+        read: async ({ limit = 100, sinceTs = 0, waitMs = 0 } = {}) => {
+          const numericLimit = Number(limit)
+          const max = Math.max(1, Math.min(500, Number.isFinite(numericLimit) ? Math.trunc(numericLimit) : 100))
+          const numericSince = Number(sinceTs)
+          const since = Number.isFinite(numericSince) ? numericSince : 0
+          const numericWait = Number(waitMs)
+          const wait = Math.max(0, Math.min(5000, Number.isFinite(numericWait) ? Math.trunc(numericWait) : 0))
+          const deadline = Date.now() + wait
+          const fresh = () =>
+            (serialMonitor.getSnapshot?.()?.lines ?? []).filter((line) => line.ts > since)
+          let matched = fresh()
+          while (matched.length === 0 && Date.now() < deadline) {
+            await new Promise((resolveWait) => setTimeout(resolveWait, 50))
+            matched = fresh()
+          }
+          const snap = serialMonitor.getSnapshot?.() ?? { connected: false, port: '', baudRate: 115200, lines: [] }
+          const picked = matched.slice(-max).map((line) => ({ ts: line.ts, source: line.source, text: line.text }))
+          return {
+            ok: true,
+            connected: Boolean(snap.connected),
+            port: snap.port || '',
+            baudRate: snap.baudRate || 115200,
+            total: matched.length,
+            returned: picked.length,
+            lines: picked,
+            lastTs: picked.length ? picked[picked.length - 1].ts : since,
+          }
+        },
+      },
+      history: {
+        save: (report, meta = {}) => pipelineHistory.saveRun(report, meta),
+        list: (opts = {}) => pipelineHistory.listRuns(opts),
+        get: (id) => pipelineHistory.getRun(id),
+      },
+      proteus: {
+        status: async () => {
+          const cfg = latestSettings?.proteus ?? {}
+          const bridge = await discoverProteusBridge({
+            overrideDir: cfg.bridgeDir ?? '',
+            explicitPdsPath: cfg.pdsPath ?? '',
+          })
+          const probe = await discoverProteus({ explicitPath: cfg.pdsPath ?? '', checkRunning: false }).catch(() => null)
+          return {
+            ok: true,
+            linked: Boolean(bridge.linked),
+            root: bridge.root || '',
+            cliPath: bridge.cliPath || '',
+            hasMcp: Boolean(bridge.hasMcp),
+            pdsAvailable: Boolean(probe?.available ?? bridge.pdsAvailable),
+            pdsPath: probe?.pdsPath || bridge.pdsPath || '',
+            python: bridge.python || '',
+            friendlyMessage: probe?.friendlyMessage || bridge.error || '',
+          }
+        },
+        inspect: async ({ project } = {}) => {
+          const cfg = latestSettings?.proteus ?? {}
+          const clean = String(project ?? '').trim()
+          if (!clean) return { ok: false, code: 'INVALID_INPUT', error: '需要提供 project（.pdsprj 路径）' }
+          return inspectProteusViaBridge({ overrideDir: cfg.bridgeDir ?? '', project: clean })
+        },
+        run: async ({ project, firmware, mcu, seconds, log, netlist, screenshot, workdir, exe } = {}) => {
+          const cfg = latestSettings?.proteus ?? {}
+          const clean = String(project ?? '').trim()
+          if (!clean) return { ok: false, code: 'INVALID_INPUT', error: '需要提供 project（.pdsprj 路径）' }
+          const numericSeconds = Number(seconds)
+          const safeSeconds = Number.isFinite(numericSeconds) && numericSeconds >= 0
+            ? Math.min(numericSeconds, 300)
+            : 3
+          let firmwarePath = String(firmware ?? '').trim()
+          if (!firmwarePath) {
+            const current = String(latestSettings?.project ?? '').trim()
+            const info = current ? await readProjectInfo(current).catch(() => null) : null
+            firmwarePath = info?.hexPath ? String(info.hexPath) : ''
+          }
+          const task = startProteusAuto({
+            overrideDir: cfg.bridgeDir ?? '',
+            project: clean,
+            seconds: safeSeconds,
+            log: log === undefined ? safeSeconds > 0 : Boolean(log),
+            firmware: firmwarePath || undefined,
+            mcu: mcu || undefined,
+            netlist: netlist || undefined,
+            screenshot: screenshot || undefined,
+            workdir: workdir || undefined,
+            exe: exe || undefined,
+          })
+          const outcome = await task.done
+          if (!outcome.ok) {
+            return {
+              ok: false,
+              code: outcome.code || (outcome.cancelled ? 'CANCELLED' : 'PROTEUS_RUN_FAILED'),
+              error: outcome.error || 'Proteus 仿真失败',
+              exitCode: outcome.exitCode ?? null,
+            }
+          }
+          return { ok: true, ...outcome.result }
+        },
+      },
+    },
     loadFailures: external.failures,
   })
   pluginHostKey = key
@@ -507,9 +872,24 @@ async function getPluginHost(settings) {
 }
 
 /** Persist settings inside one queued read/merge/atomic-rename operation.
- * Nested groups (notably ai.inline) are merged without discarding omitted keys. */
-async function saveSettings(patch) {
-  return settingsStore.update(patch)
+ * Accepts either a patch object or `(latestSettings) => patch` evaluated under the lock.
+ * Credential fields route to `.credentials.json` and are stripped from `settings.json` on disk. */
+async function saveSettings(patchOrFn) {
+  const saved = await saveCredentialsPatch({
+    patch:
+      typeof patchOrFn === 'function'
+        ? (latest) => patchOrFn(normalizeSettingsShape(latest))
+        : patchOrFn,
+    settingsStore,
+    credentialsStore,
+    enqueue: enqueueSettings,
+  })
+  const normalized = normalizeSettingsShape(saved)
+  latestSettings = normalized
+  if (normalized?.updater && typeof normalized.updater === 'object') {
+    updaterManager.configure(normalized.updater)
+  }
+  return normalized
 }
 
 /** Resolve a path and refuse anything outside the project directory. */
@@ -891,6 +1271,7 @@ function effectiveAi(settings, aiPatch = {}) {
       apiStyle: process.env.KEIL_IDE_INLINE_STYLE ?? (['auto', 'fim', 'chat'].includes(inline.apiStyle) ? inline.apiStyle : 'auto'),
       disableThinking: inline.disableThinking !== false,
       stop: Array.isArray(inline.stop) ? inline.stop : DEFAULT_STOPS,
+      disableInFiles: normalizeDisableInFiles(inline.disableInFiles),
     },
   }
 }
@@ -1102,6 +1483,14 @@ const AUTO_APPROVE_TOOLS = new Set([
   'keil_memory_map',
   'keil_timer_calc',
   'keil_sfr_lookup',
+  'keil_read_file',
+  'keil_grep',
+  'keil_debug_status',
+  'keil_debug_read',
+  'keil_serial_status',
+  'keil_serial_read',
+  'keil_proteus_status',
+  'keil_proteus_inspect',
 ])
 const pendingToolApprovals = new Map()
 const MAX_TOOL_TURNS = 6
@@ -1254,7 +1643,126 @@ async function streamChatStep({ send, ai, messages, tools = [], signal, isClient
   }
 }
 
-async function runToolChatLoop({ res, ai, messages, tools, host, saveTurn, signal, initialText = '' }) {
+async function continueToolChatLoop({
+  res,
+  send,
+  ai,
+  messages,
+  tools,
+  host,
+  saveTurn,
+  signal,
+  initialText = '',
+  initialUsage = null,
+  isClientGone = () => false,
+  allowToolFallback = false,
+  skillMeta = null,
+}) {
+  let activeTools = tools
+  let accumulatedText = initialText
+  let lastUsage = initialUsage
+  const extraDone = skillMeta ? { skill: skillMeta.skill ?? '', skillAuto: Boolean(skillMeta.skillAuto) } : {}
+
+  for (let turn = 0; turn < MAX_TOOL_TURNS; turn += 1) {
+    if (signal?.aborted || isClientGone()) return
+    let step = await streamChatStep({ send, ai, messages, tools: activeTools, signal, isClientGone })
+    if (!step.ok && step.status === 400 && allowToolFallback && activeTools.length > 0 && turn === 0) {
+      activeTools = []
+      step = await streamChatStep({ send, ai, messages, tools: [], signal, isClientGone })
+    }
+    if (!step.ok) {
+      if (step.error && !isClientGone()) send({ error: step.error, url: step.url })
+      return
+    }
+    if (step.usage) {
+      lastUsage = step.usage
+      chatMeter.observeUsage(step.usage)
+    }
+    if (step.text) accumulatedText += step.text
+    if (step.stoppedForLimit) {
+      send({
+        done: true,
+        text: accumulatedText,
+        reasoning: step.reasoning,
+        url: step.url,
+        model: ai.model,
+        usage: lastUsage,
+        finishReason: 'chars',
+        truncated: true,
+        limit: sizeOrZero(ai.maxOutputChars),
+        contentChars: accumulatedText.length,
+        reasoningChars: step.reasoning.length,
+        ...extraDone,
+      })
+      if (accumulatedText) await saveTurn(accumulatedText).catch(() => {})
+      return
+    }
+    if (!step.toolCalls.length) {
+      send({
+        done: true,
+        text: accumulatedText,
+        reasoning: step.reasoning,
+        url: step.url,
+        model: ai.model,
+        usage: lastUsage,
+        finishReason: step.finishReason,
+        contentChars: accumulatedText.length,
+        reasoningChars: step.reasoning.length,
+        maxTokens: outputCap(ai),
+        maxOutputChars: sizeOrZero(ai.maxOutputChars),
+        ...extraDone,
+      })
+      if (accumulatedText) await saveTurn(accumulatedText).catch(() => {})
+      return
+    }
+
+    messages.push({ role: 'assistant', content: step.text || '', tool_calls: step.toolCalls })
+    const needsApproval = []
+    for (const tc of step.toolCalls) {
+      if (AUTO_APPROVE_TOOLS.has(tc.function.name)) {
+        const args = parseToolArgs(tc.function.arguments)
+        send({ toolCall: { id: tc.id, name: tc.function.name, args, auto: true } })
+        const exec = await execPluginToolCall(host, tc)
+        send({ toolResult: { id: tc.id, name: exec.name, ok: exec.ok, result: exec.result } })
+        messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(exec.result) })
+      } else {
+        needsApproval.push(tc)
+      }
+    }
+
+    if (needsApproval.length > 0) {
+      const approvalId = randomUUID()
+      pendingToolApprovals.set(approvalId, {
+        createdAt: Date.now(),
+        ai,
+        messages,
+        tools: activeTools,
+        host,
+        saveTurn,
+        calls: needsApproval,
+        accumulatedText,
+        lastUsage,
+        skillMeta,
+      })
+      setTimeout(() => pendingToolApprovals.delete(approvalId), 15 * 60 * 1000).unref?.()
+      send({
+        toolApproval: {
+          approvalId,
+          calls: needsApproval.map((tc) => ({
+            id: tc.id,
+            name: tc.function.name,
+            args: parseToolArgs(tc.function.arguments),
+          })),
+        },
+      })
+      return
+    }
+  }
+  send({ done: true, text: accumulatedText, model: ai.model, usage: lastUsage, finishReason: 'tool_turns', ...extraDone })
+  if (accumulatedText) await saveTurn(accumulatedText).catch(() => {})
+}
+
+async function runToolChatLoop({ res, ai, messages, tools, host, saveTurn, signal, initialText = '', skillMeta = null }) {
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache',
@@ -1266,114 +1774,34 @@ async function runToolChatLoop({ res, ai, messages, tools, host, saveTurn, signa
     if (clientGone || res.writableEnded) return
     res.write(`data: ${JSON.stringify(payload)}\n\n`)
   }
-  res.on('close', () => {
+  const onClose = () => {
     if (!finished && !res.writableEnded) clientGone = true
-  })
-
-  let activeTools = tools
-  let accumulatedText = initialText
-  let lastUsage = null
+  }
+  res.on('close', onClose)
 
   try {
-    for (let turn = 0; turn < MAX_TOOL_TURNS; turn += 1) {
-      let step = await streamChatStep({ send, ai, messages, tools: activeTools, signal, isClientGone: () => clientGone })
-      if (!step.ok && step.status === 400 && activeTools.length > 0 && turn === 0) {
-        activeTools = []
-        step = await streamChatStep({ send, ai, messages, tools: [], signal, isClientGone: () => clientGone })
-      }
-      if (!step.ok) {
-        if (step.error) send({ error: step.error, url: step.url })
-        return
-      }
-      if (step.usage) {
-        lastUsage = step.usage
-        chatMeter.observeUsage(step.usage)
-      }
-      if (step.text) accumulatedText += step.text
-      if (step.stoppedForLimit) {
-        send({
-          done: true,
-          text: accumulatedText,
-          reasoning: step.reasoning,
-          url: step.url,
-          model: ai.model,
-          usage: lastUsage,
-          finishReason: 'chars',
-          truncated: true,
-          limit: sizeOrZero(ai.maxOutputChars),
-          contentChars: accumulatedText.length,
-          reasoningChars: step.reasoning.length,
-        })
-        if (accumulatedText) await saveTurn(accumulatedText).catch(() => {})
-        return
-      }
-      if (!step.toolCalls.length) {
-        send({
-          done: true,
-          text: accumulatedText,
-          reasoning: step.reasoning,
-          url: step.url,
-          model: ai.model,
-          usage: lastUsage,
-          finishReason: step.finishReason,
-          contentChars: accumulatedText.length,
-          reasoningChars: step.reasoning.length,
-          maxTokens: outputCap(ai),
-          maxOutputChars: sizeOrZero(ai.maxOutputChars),
-        })
-        if (accumulatedText) await saveTurn(accumulatedText).catch(() => {})
-        return
-      }
-
-      messages.push({ role: 'assistant', content: step.text || '', tool_calls: step.toolCalls })
-      const needsApproval = []
-      for (const tc of step.toolCalls) {
-        if (AUTO_APPROVE_TOOLS.has(tc.function.name)) {
-          const args = parseToolArgs(tc.function.arguments)
-          send({ toolCall: { id: tc.id, name: tc.function.name, args, auto: true } })
-          const exec = await execPluginToolCall(host, tc)
-          send({ toolResult: { id: tc.id, name: exec.name, ok: exec.ok, result: exec.result } })
-          messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(exec.result) })
-        } else {
-          needsApproval.push(tc)
-        }
-      }
-
-      if (needsApproval.length > 0) {
-        const approvalId = randomUUID()
-        pendingToolApprovals.set(approvalId, {
-          createdAt: Date.now(),
-          ai,
-          messages,
-          tools: activeTools,
-          host,
-          saveTurn,
-          calls: needsApproval,
-          accumulatedText,
-        })
-        setTimeout(() => pendingToolApprovals.delete(approvalId), 15 * 60 * 1000).unref?.()
-        send({
-          toolApproval: {
-            approvalId,
-            calls: needsApproval.map((tc) => ({
-              id: tc.id,
-              name: tc.function.name,
-              args: parseToolArgs(tc.function.arguments),
-            })),
-          },
-        })
-        return
-      }
-    }
-    send({ done: true, text: accumulatedText, model: ai.model, usage: lastUsage, finishReason: 'tool_turns' })
-    if (accumulatedText) await saveTurn(accumulatedText).catch(() => {})
+    await continueToolChatLoop({
+      res,
+      send,
+      ai,
+      messages,
+      tools,
+      host,
+      saveTurn,
+      signal,
+      initialText,
+      isClientGone: () => clientGone,
+      allowToolFallback: true,
+      skillMeta,
+    })
   } finally {
     finished = true
+    res.off?.('close', onClose)
     if (!res.writableEnded) res.end()
   }
 }
 
-async function streamChat(res, ai, messages) {
+async function streamChat(res, ai, messages, extraDone = {}) {
   const url = `${ai.baseURL}/chat/completions`
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), CHAT_TIMEOUT_MS)
@@ -1500,6 +1928,7 @@ async function streamChat(res, ai, messages) {
         limit: maxChars,
         contentChars: text.length,
         reasoningChars: reasoning.length,
+        ...extraDone,
       })
       return { usage, text }
     }
@@ -1521,6 +1950,7 @@ async function streamChat(res, ai, messages) {
       reasoningChars: reasoning.length,
       maxTokens: outputCap(ai),
       maxOutputChars: sizeOrZero(ai.maxOutputChars),
+      ...extraDone,
     })
     return { usage, text: full }
   } catch (error) {
@@ -1953,7 +2383,7 @@ async function buildProjectTree(info) {
     return nodes
   }
 
-  const fileNode = async (entry) => {
+  const fileNode = async (entry, { groupName = '', targetName = '' } = {}) => {
     const absolute = isAbsolute(entry.path || '') ? entry.path : resolve(info.projectDir, entry.path || entry.name)
     const exists = await statOrNull(absolute)
     const node = {
@@ -1961,6 +2391,8 @@ async function buildProjectTree(info) {
       kind: 'file',
       fileType: entry.fileType,
       path: absolute,
+      groupName,
+      targetName,
       missing: !exists,
       children: [],
     }
@@ -1976,10 +2408,10 @@ async function buildProjectTree(info) {
     const groups = []
     for (const group of target.groups) {
       const children = []
-      for (const entry of group.files) children.push(await fileNode(entry))
-      groups.push({ label: group.name, kind: 'group', children })
+      for (const entry of group.files) children.push(await fileNode(entry, { groupName: group.name, targetName: target.name }))
+      groups.push({ label: group.name, kind: 'group', groupName: group.name, targetName: target.name, children })
     }
-    targets.push({ label: target.name, kind: 'target', children: groups })
+    targets.push({ label: target.name, kind: 'target', targetName: target.name, children: groups })
   }
 
   // On-disk sources the project never declares would silently not compile, so the
@@ -2121,6 +2553,30 @@ const POST_ROUTES = new Set([
   '/api/tools/call',
   '/api/license/activate',
   '/api/license/clear',
+  '/api/debug/connect',
+  '/api/debug/disconnect',
+  '/api/debug/enter',
+  '/api/debug/exit',
+  '/api/debug/control',
+  '/api/debug/breakpoint/set',
+  '/api/debug/breakpoint/clear',
+  '/api/debug/read',
+  '/api/debug/write',
+  '/api/serial/open',
+  '/api/serial/close',
+  '/api/serial/send',
+  '/api/discovery/install',
+  '/api/updater/check',
+  '/api/updater/config',
+  '/api/search/replace',
+  '/api/project/file/rename',
+  '/api/project/file/delete',
+  '/api/project/group/add-file',
+  '/api/project/group/remove-file',
+  '/api/proteus/inspect',
+  '/api/proteus/bind',
+  '/api/proteus/launch',
+  '/api/proteus/run',
 ])
 
 /** API routing. */
@@ -2238,55 +2694,147 @@ async function handleApi(req, res, url) {
         if (uiPatch.theme !== undefined) uiPatch.theme = uiPatch.theme === 'light' ? 'light' : 'dark'
         patch.ui = uiPatch
       }
-      if (patch.splash && typeof patch.splash === 'object') {
-        patch.splash = normalizeSplash(patch.splash, settings.splash)
-      }
-      if (patch.background && typeof patch.background === 'object') {
-        patch.background = normalizeBackground(patch.background, settings.background)
-      }
+      const rawSplash = patch.splash && typeof patch.splash === 'object' ? patch.splash : null
+      const rawBackground = patch.background && typeof patch.background === 'object' ? patch.background : null
+      const rawModels = Array.isArray(patch.models) ? patch.models : null
       if (patch.ai && typeof patch.ai === 'object') {
         const aiPatch = { ...patch.ai }
         if (aiPatch.clearApiKey) {
           // "清除密钥" clears EVERY role: the chat key, the completion key, and the
-          // key of every configured model.
+          // key of every configured model. Keep clearApiKey=true for saveCredentialsPatch.
+          aiPatch.clearApiKey = true
           aiPatch.apiKey = ''
           aiPatch.inline = { ...(aiPatch.inline ?? {}), apiKey: '' }
-          delete aiPatch.clearApiKey
           clearKeys = true
-        } else if (typeof aiPatch.apiKey === 'string' && aiPatch.apiKey.trim() === '') {
-          delete aiPatch.apiKey // an empty string means "leave the stored key alone"
+        } else {
+          if (typeof aiPatch.apiKey === 'string' && aiPatch.apiKey.trim() === '') {
+            delete aiPatch.apiKey // an empty string means "leave the stored key alone"
+          }
+          if (aiPatch.inline && typeof aiPatch.inline === 'object') {
+            const inlinePatch = { ...aiPatch.inline }
+            if (typeof inlinePatch.apiKey === 'string' && inlinePatch.apiKey.trim() === '') {
+              delete inlinePatch.apiKey
+            }
+            if (inlinePatch.disableInFiles !== undefined) {
+              inlinePatch.disableInFiles = normalizeDisableInFiles(inlinePatch.disableInFiles)
+            }
+            aiPatch.inline = inlinePatch
+          }
         }
         patch.ai = aiPatch
       }
-      // Multi-model list: sanitize before it reaches disk. Deleting every entry is
-      // refused (the legacy `ai` config would silently take over again).
-      if (Array.isArray(patch.models)) {
-        const cleaned = cleanModels(patch.models, modelEntries(settings))
-        if (cleaned.length) {
-          patch.models = cleaned
-          if (!cleaned.some((entry) => entry.id === patch.activeModelId)) patch.activeModelId = cleaned[0].id
-        } else {
-          delete patch.models
-          delete patch.activeModelId
+      if (patch.discovery !== undefined) {
+        if (!patch.discovery || typeof patch.discovery !== 'object' || Array.isArray(patch.discovery)) {
+          return sendJson(res, 400, { ok: false, error: 'discovery 必须是对象' })
         }
+        const discPatch = { ...patch.discovery }
+        if (discPatch.indexes !== undefined) {
+          if (!Array.isArray(discPatch.indexes)) {
+            return sendJson(res, 400, { ok: false, error: 'discovery.indexes 必须是数组' })
+          }
+          const validatedIndexes = []
+          for (const entry of discPatch.indexes) {
+            const rawUrl = typeof entry === 'string' ? entry : entry?.url
+            const urlCheck = validateDiscoveryUrl(rawUrl)
+            if (!urlCheck.ok) {
+              return sendJson(res, 400, { ok: false, error: urlCheck.error })
+            }
+            validatedIndexes.push({
+              name: typeof entry === 'object' && entry ? String(entry.name ?? '').trim() : '',
+              url: urlCheck.url,
+              enabled: typeof entry === 'object' && entry ? entry.enabled !== false : true,
+            })
+          }
+          discPatch.indexes = validatedIndexes
+        }
+        patch.discovery = discPatch
       }
-      // Explicit clearing must run AFTER the "blank key keeps the stored one" rule,
-      // otherwise sanitizing would put the old keys straight back.
-      if (clearKeys) {
-        patch.models = (patch.models ?? modelEntries(settings)).map((entry) => ({ ...entry, apiKey: '' }))
-        if (!patch.activeModelId) patch.activeModelId = settings.activeModelId
+      if (patch.updater !== undefined) {
+        if (!patch.updater || typeof patch.updater !== 'object' || Array.isArray(patch.updater)) {
+          return sendJson(res, 400, { ok: false, error: 'updater 必须是对象' })
+        }
+        if (patch.updater.feedUrl !== undefined) {
+          const feedCheck = validateUpdaterFeedUrl(patch.updater.feedUrl)
+          if (!feedCheck.ok) {
+            return sendJson(res, 400, { ok: false, error: feedCheck.error })
+          }
+        }
+        const configured = updaterManager.configure(patch.updater)
+        if (!configured.ok) {
+          return sendJson(res, 400, { ok: false, error: configured.error })
+        }
+        patch.updater = configured.config
       }
-      return sendJson(res, 200, redactSettings(await saveSettings(patch)))
+      if (patch.compiler !== undefined) {
+        if (!patch.compiler || typeof patch.compiler !== 'object' || Array.isArray(patch.compiler)) {
+          return sendJson(res, 400, { ok: false, error: 'compiler 必须是对象' })
+        }
+        const compPatch = { ...patch.compiler }
+        if (compPatch.backend !== undefined) {
+          const b = String(compPatch.backend ?? '').trim().toLowerCase()
+          compPatch.backend = ['keil', 'sdcc', 'auto'].includes(b) ? b : 'keil'
+        }
+        if (compPatch.sdccPath !== undefined) {
+          compPatch.sdccPath = String(compPatch.sdccPath ?? '').trim()
+        }
+        if (compPatch.model !== undefined) {
+          const m = String(compPatch.model ?? '').trim().toLowerCase()
+          compPatch.model = ['small', 'medium', 'large', 'huge'].includes(m) ? m : 'small'
+        }
+        patch.compiler = compPatch
+      }
+      if (patch.projectCompilers !== undefined) {
+        if (!patch.projectCompilers || typeof patch.projectCompilers !== 'object' || Array.isArray(patch.projectCompilers)) {
+          return sendJson(res, 400, { ok: false, error: 'projectCompilers 必须是对象' })
+        }
+        patch.projectCompilers = normalizeProjectCompilers(patch.projectCompilers)
+      }
+      const cleanedMeta = settings[kCleanedProjectMeta]
+      const saved = await saveSettings((latest) => {
+        const nextPatch = { ...patch }
+        if (rawSplash) nextPatch.splash = normalizeSplash(rawSplash, latest.splash)
+        if (rawBackground) nextPatch.background = normalizeBackground(rawBackground, latest.background)
+        if (nextPatch.project === undefined && cleanedMeta?.projectDropped && latest.project === cleanedMeta.droppedProject) {
+          nextPatch.project = ''
+        }
+        if (nextPatch.recent === undefined && cleanedMeta?.recentDropped && Array.isArray(latest.recent)) {
+          nextPatch.recent = latest.recent.filter((entry) => !cleanedMeta.droppedRecent.has(entry))
+        }
+        // Multi-model list: sanitize inside the lock against the latest stored models+credentials.
+        if (rawModels) {
+          const cleaned = cleanModels(rawModels, modelEntries(latest))
+          if (cleaned.length) {
+            nextPatch.models = cleaned
+            const targetActive = nextPatch.activeModelId !== undefined ? nextPatch.activeModelId : latest.activeModelId
+            if (!cleaned.some((entry) => entry.id === targetActive)) nextPatch.activeModelId = cleaned[0].id
+          } else {
+            delete nextPatch.models
+            delete nextPatch.activeModelId
+          }
+        }
+        // Explicit clearing must run AFTER the "blank key keeps the stored one" rule.
+        if (clearKeys) {
+          nextPatch.models = (nextPatch.models ?? modelEntries(latest)).map((entry) => ({ ...entry, apiKey: '' }))
+          if (!nextPatch.activeModelId && latest.activeModelId) nextPatch.activeModelId = latest.activeModelId
+        }
+        return nextPatch
+      })
+      return sendJson(res, 200, redactSettings(saved))
     }
     // `paths` is not a preference: the 诊断/关于 tab shows where things live.
     return sendJson(res, 200, {
       ...redactSettings(settings),
-      paths: { settingsFile: SETTINGS_PATH, appDir: here },
+      paths: { settingsFile: SETTINGS_PATH, credentialsFile: CREDENTIALS_PATH, appDir: here },
     })
   }
 
   if (url.pathname === '/api/doctor') {
-    return sendJson(res, 200, await inspectToolchain(run))
+    const compilerCfg = settings.compiler ?? {}
+    const [toolchain, compilers] = await Promise.all([
+      inspectToolchain(run),
+      inspectAllCompilers(run, { sdccPath: compilerCfg.sdccPath ?? '' }),
+    ])
+    return sendJson(res, 200, { ...toolchain, compilers })
   }
 
   if (url.pathname === '/api/project') {
@@ -2321,21 +2869,57 @@ async function handleApi(req, res, url) {
     const project = body.project || settings.project
     if (!project) return sendJson(res, 400, { error: '还没有打开工程：先点「新建工程…」或「打开工程…」' })
     const mode = body.mode === 'rebuild' ? 'rebuild' : body.mode === 'clean' ? 'clean' : 'build'
+    const compilerCfg = settings.compiler ?? {}
+    const projectKey = normalizeProjectKey(project)
+    const projectCompiler = projectKey ? settings.projectCompilers?.[projectKey] : undefined
+    const rawBodyCompiler = typeof body.compiler === 'string' && body.compiler.trim() ? body.compiler.trim().toLowerCase() : undefined
+    const compiler = String(rawBodyCompiler ?? projectCompiler ?? compilerCfg.backend ?? 'keil').trim().toLowerCase() || 'keil'
+    const sdccPath =
+      typeof body.sdccPath === 'string' && body.sdccPath.trim()
+        ? body.sdccPath.trim()
+        : String(compilerCfg.sdccPath ?? '').trim()
+    const targetOpts = await readTargetOptions(project, {
+      projectCompilers: settings.projectCompilers ?? {},
+      globalCompiler: compilerCfg.backend ?? 'keil',
+    }).catch(() => null)
+    const projectSdccModel = targetOpts?.ok
+      ? (targetOpts.memoryModel === 'compact' ? 'medium' : targetOpts.memoryModel)
+      : undefined
+    const rawBodyModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim().toLowerCase() : undefined
+    const hasProjectOverride = Boolean(projectCompiler)
+    const model =
+      String(rawBodyModel ?? (hasProjectOverride ? projectSdccModel : undefined) ?? compilerCfg.model ?? projectSdccModel ?? 'small')
+        .trim()
+        .toLowerCase() || 'small'
     try {
-      // Queued, not rejected: a second F7 waits for the first UV4 run to finish
-      // instead of racing it over the same Objects/ directory.
-      const { result, queued } = withBuildGate(() => buildProject(run, { project, mode }), {
-        kind: 'project', project, rebuild: mode === 'rebuild',
-      })
-      const value = await result
       const info = await readProjectInfo(project).catch(() => undefined)
+      let iramSize = body.iramSize
+      let xramSize = body.xramSize
+      let codeSize = body.codeSize
+      if ((compiler === 'sdcc' || compiler === 'auto') && info?.device) {
+        const library = await loadDeviceLibrary(run, { projectDir: info.projectDir }).catch(() => undefined)
+        const device = library?.ok ? library.byName.get(info.device) : undefined
+        if (device) {
+          if (iramSize === undefined && device.iramSize) iramSize = device.iramSize
+          if (xramSize === undefined && device.xramSize && device.xramSize !== '0x0') xramSize = device.xramSize
+          if (codeSize === undefined && device.iromSize && device.iromSize !== '0x0') codeSize = device.iromSize
+        }
+      }
+      // Queued, not rejected: a second F7 waits for the first build to finish
+      // instead of racing it over the same Objects/ directory.
+      const { result, queued } = withBuildGate(
+        () => compileProject(run, { compiler, project, mode, sdccPath, model, iramSize, xramSize, codeSize }),
+        { kind: 'project', project, rebuild: mode === 'rebuild' },
+      )
+      const value = await result
+      const latestInfo = await readProjectInfo(project).catch(() => info)
       return sendJson(res, 200, {
         value,
-        hex: info ? await hexInfo(info) : undefined,
+        hex: latestInfo ? await hexInfo(latestInfo) : undefined,
         ...(queued ? { queued: true } : {}),
       })
     } catch (error) {
-      return sendJson(res, 200, { error: error.message, project, mode })
+      return sendJson(res, 200, { error: error.message, project, mode, compiler })
     }
   }
 
@@ -2590,18 +3174,22 @@ async function handleApi(req, res, url) {
     if (fileStat.isDirectory()) return sendJson(res, 400, { error: '这是一个文件夹，请用"选择文件夹"' })
     if (wantsProject) {
       // Remember it, so it shows up in the project dropdown next time.
-      const recent = [...new Set([chosen, ...(settings.recent ?? [])])].slice(0, 12)
-      await saveSettings({ ...settings, project: chosen, recent })
-      settings.project = chosen
-      settings.recent = recent
-      return sendJson(res, 200, { ok: true, project: chosen, bytes: fileStat.size, recent })
+      const saved = await saveSettings((latest) => ({
+        project: chosen,
+        recent: [...new Set([chosen, ...(latest.recent ?? [])])].slice(0, 12),
+      }))
+      settings.project = saved.project
+      settings.recent = saved.recent
+      return sendJson(res, 200, { ok: true, project: chosen, bytes: fileStat.size, recent: saved.recent })
     }
     if (wantsWorkspace) {
-      const recentWorkspaces = [...new Set([chosen, ...(settings.recentWorkspaces ?? [])])].slice(0, 12)
-      await saveSettings({ ...settings, workspace: chosen, recentWorkspaces })
-      settings.workspace = chosen
-      settings.recentWorkspaces = recentWorkspaces
-      return sendJson(res, 200, { ok: true, workspace: chosen, bytes: fileStat.size, recentWorkspaces })
+      const saved = await saveSettings((latest) => ({
+        workspace: chosen,
+        recentWorkspaces: [...new Set([chosen, ...(latest.recentWorkspaces ?? [])])].slice(0, 12),
+      }))
+      settings.workspace = saved.workspace
+      settings.recentWorkspaces = saved.recentWorkspaces
+      return sendJson(res, 200, { ok: true, workspace: chosen, bytes: fileStat.size, recentWorkspaces: saved.recentWorkspaces })
     }
     sessionFiles.add(chosen.toLowerCase())
     return sendJson(res, 200, { ok: true, path: chosen, bytes: fileStat.size })
@@ -2815,10 +3403,12 @@ async function handleApi(req, res, url) {
     const name = parsed.name || basename(workspaceFile).replace(/\.uvmpw$/i, '')
     await writeFile(workspaceFile, workspaceXml({ name, projects: members }), 'utf8')
     if (isNew) {
-      const recentWorkspaces = [...new Set([workspaceFile, ...(settings.recentWorkspaces ?? [])])].slice(0, 12)
-      await saveSettings({ ...settings, workspace: workspaceFile, recentWorkspaces })
-      settings.workspace = workspaceFile
-      settings.recentWorkspaces = recentWorkspaces
+      const saved = await saveSettings((latest) => ({
+        workspace: workspaceFile,
+        recentWorkspaces: [...new Set([workspaceFile, ...(latest.recentWorkspaces ?? [])])].slice(0, 12),
+      }))
+      settings.workspace = saved.workspace
+      settings.recentWorkspaces = saved.recentWorkspaces
     }
     return sendJson(res, 200, { ok: true, workspace: workspaceFile, name, backup, projects: members.length })
   }
@@ -2961,6 +3551,38 @@ async function handleApi(req, res, url) {
       return reply(200, { ok: false, error: `ai.mode=${ai.mode} 不支持行内补全`, items: [] })
     }
     if (!ai.inline.enabled) return reply(200, { ok: false, error: '行内补全已关闭', items: [] })
+    const project = body.project || settings.project
+    const filePath = String(body.filePath ?? '').trim()
+    const projectInfo = project ? await readProjectInfo(project).catch(() => undefined) : undefined
+    const projectDir = projectInfo?.projectDir || (project ? dirname(resolve(project)) : '')
+    if (filePath) {
+      let ignoreText = ''
+      const ignoreDirs = []
+      if (projectDir) {
+        ignoreDirs.push(projectDir)
+        const rootDir = await findProjectRoot(projectDir).catch(() => '')
+        if (rootDir && resolve(rootDir) !== resolve(projectDir)) ignoreDirs.push(rootDir)
+      } else if (isAbsolute(filePath)) {
+        const rootDir = await findProjectRoot(dirname(filePath)).catch(() => '')
+        if (rootDir) ignoreDirs.push(rootDir)
+      }
+      for (const dir of ignoreDirs) {
+        const rawIgnore = await readFile(join(dir, '.continueignore'), 'utf8').catch(() => null)
+        if (typeof rawIgnore === 'string') {
+          ignoreText = rawIgnore
+          break
+        }
+      }
+      const ignoreCheck = shouldDisableCompletion({
+        filePath,
+        projectDir,
+        ignoreText,
+        disableInFiles: ai.inline.disableInFiles,
+      })
+      if (ignoreCheck.disabled) {
+        return reply(200, { ok: true, text: '', items: [], disabled: true, reason: ignoreCheck.reason })
+      }
+    }
     const prefix = String(body.prefix ?? '')
     const suffix = String(body.suffix ?? '')
     if (prefix.trim().length < ai.inline.minPrefixChars) return reply(200, { ok: true, text: '', items: [] })
@@ -2979,7 +3601,6 @@ async function handleApi(req, res, url) {
         ? decideMultiline(multilineMode, { lineBefore, lineAfter })
         : Boolean(body.multiline)
 
-    const project = body.project || settings.project
     const contextText = project
       ? buildCompletionContext({
           prefix: clippedPrefix.text,
@@ -3097,21 +3718,32 @@ async function handleApi(req, res, url) {
   }
 
   if (url.pathname === '/api/models/select' && req.method === 'POST') {
-    // Chat-side picker: switch the active model and/or its reasoning level without
-    // round-tripping the whole list from the browser (keys stay server-side).
+    // Chat-side picker: switch the active model and/or its reasoning level inside
+    // the settings/credentials lock so concurrent settings saves never get clobbered.
     const body = await readBody(req)
     const id = String(body.id ?? '').trim()
-    const list = modelEntries(settings)
-    if (!list.some((entry) => entry.id === id)) {
-      return sendJson(res, 404, { error: `没有这个模型: ${id || '(空)'}` })
-    }
     const effort = body.reasoningEffort
     if (effort !== undefined && !MODEL_EFFORTS.has(effort)) {
       return sendJson(res, 400, { error: `推理等级只能是 off / low / high / max，收到 ${JSON.stringify(effort)}` })
     }
-    const next = list.map((entry) => (entry.id === id && effort !== undefined ? { ...entry, reasoningEffort: effort } : entry))
-    const saved = await saveSettings({ models: next, activeModelId: id })
-    return sendJson(res, 200, { ok: true, ...redactSettings(saved) })
+    try {
+      const saved = await saveSettings((latest) => {
+        const list = modelEntries(latest)
+        if (!list.some((entry) => entry.id === id)) {
+          throw new SettingsHttpError(404, `没有这个模型: ${id || '(空)'}`)
+        }
+        const next = list.map((entry) =>
+          entry.id === id && effort !== undefined ? { ...entry, reasoningEffort: effort } : entry,
+        )
+        return { models: next, activeModelId: id }
+      })
+      return sendJson(res, 200, { ok: true, ...redactSettings(saved) })
+    } catch (error) {
+      if (error instanceof SettingsHttpError) {
+        return sendJson(res, error.status, { error: error.message })
+      }
+      throw error
+    }
   }
 
   if (url.pathname === '/api/ai/test') {
@@ -3157,7 +3789,30 @@ async function handleApi(req, res, url) {
 
   if (await handleSkillsRoute({ req, res, url, settings, readBody, sendJson, readProjectInfo, listSkills })) return
 
-  if (await handleDeviceRoute({ req, res, url, run, readBody, sendJson })) return
+  if (await handleDeviceRoute({ req, res, url, run, settings, readProjectInfo, readBody, sendJson })) return
+
+  if (await handleDebugRoute({ req, res, url, settings, uvscClient, readProjectInfo, readBody, sendJson })) return
+
+  if (await handleSearchRoute({ req, res, url, settings, readBody, sendJson })) return
+
+  if (await handleProjectRoute({ req, res, url, settings, saveSettings, readBody, sendJson })) return
+
+  if (await handleProteusRoute({ req, res, url, settings, readProjectInfo, readBody, sendJson })) return
+
+  if (await handleSerialRoute({
+    req,
+    res,
+    url,
+    run,
+    serialMonitor,
+    getActiveFlash: () => activeFlash,
+    readBody,
+    sendJson,
+  })) return
+
+  if (await handleDiscoveryRoute({ req, res, url, settings, readBody, sendJson, readProjectInfo })) return
+
+  if (await handleUpdaterRoute({ req, res, url, settings, saveSettings, updaterManager, readBody, sendJson })) return
 
   if (url.pathname === '/api/chat/history') {
     if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' })
@@ -3256,6 +3911,7 @@ async function handleApi(req, res, url) {
     // The UI asks for text/event-stream to render tokens as they arrive; plain
     // callers (no Accept header) get one JSON response instead.
     const wantsStream = String(req.headers.accept ?? '').includes('text/event-stream') && ai.stream
+    const skillMeta = { skill: skill.name, skillAuto: skill.auto }
     if (wantsStream) {
       if (body.useTools) {
         const host = await getPluginHost(settings)
@@ -3264,11 +3920,11 @@ async function handleApi(req, res, url) {
           function: { name: t.name, description: t.description, parameters: t.parameters },
         }))
         if (tools.length > 0) {
-          await runToolChatLoop({ res, ai, messages, tools, host, saveTurn, signal: disconnect.signal })
+          await runToolChatLoop({ res, ai, messages, tools, host, saveTurn, signal: disconnect.signal, skillMeta })
           return
         }
       }
-      const outcome = await streamChat(res, ai, messages)
+      const outcome = await streamChat(res, ai, messages, skillMeta)
       if (outcome?.usage) chatMeter.observeUsage(outcome.usage)
       if (outcome?.text) await saveTurn(outcome.text).catch(() => {})
       return
@@ -3289,92 +3945,59 @@ async function handleApi(req, res, url) {
     pendingToolApprovals.delete(approvalId)
 
     const disconnect = new AbortController()
-    res.on('close', () => {
-      if (!res.writableEnded) disconnect.abort()
-    })
+    let finished = false
+    let clientGone = false
+    const onClose = () => {
+      if (!finished && !res.writableEnded) {
+        clientGone = true
+        disconnect.abort()
+      }
+    }
+    res.on('close', onClose)
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache',
       connection: 'keep-alive',
     })
     const send = (payload) => {
-      if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`)
+      if (!clientGone && !res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`)
     }
-    for (const tc of pending.calls) {
-      const args = parseToolArgs(tc.function.arguments)
-      send({ toolCall: { id: tc.id, name: tc.function.name, args, auto: false } })
-      if (decision === 'approve') {
-        const exec = await execPluginToolCall(pending.host, tc)
-        send({ toolResult: { id: tc.id, name: exec.name, ok: exec.ok, result: exec.result } })
-        pending.messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(exec.result) })
-      } else {
-        const denied = { ok: false, denied: true, error: '用户拒绝执行该工具' }
-        send({ toolResult: { id: tc.id, name: tc.function.name, ok: false, result: denied } })
-        pending.messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(denied) })
-      }
-    }
-    // Continue the agent loop using the same open SSE stream.
-    let activeTools = pending.tools
-    let accumulatedText = pending.accumulatedText || ''
-    let lastUsage = null
     try {
-      for (let turn = 0; turn < MAX_TOOL_TURNS; turn += 1) {
-        const step = await streamChatStep({ send, ai: pending.ai, messages: pending.messages, tools: activeTools, signal: disconnect.signal })
-        if (!step.ok) {
-          if (step.error) send({ error: step.error, url: step.url })
-          return
-        }
-        if (step.usage) {
-          lastUsage = step.usage
-          chatMeter.observeUsage(step.usage)
-        }
-        if (step.text) accumulatedText += step.text
-        if (!step.toolCalls.length) {
-          send({
-            done: true,
-            text: accumulatedText,
-            reasoning: step.reasoning,
-            url: step.url,
-            model: pending.ai.model,
-            usage: lastUsage,
-            finishReason: step.finishReason,
-            contentChars: accumulatedText.length,
-            reasoningChars: step.reasoning.length,
-          })
-          if (accumulatedText) await pending.saveTurn(accumulatedText).catch(() => {})
-          return
-        }
-        pending.messages.push({ role: 'assistant', content: step.text || '', tool_calls: step.toolCalls })
-        const nextApproval = []
-        for (const tc of step.toolCalls) {
-          if (AUTO_APPROVE_TOOLS.has(tc.function.name)) {
-            const args = parseToolArgs(tc.function.arguments)
-            send({ toolCall: { id: tc.id, name: tc.function.name, args, auto: true } })
-            const exec = await execPluginToolCall(pending.host, tc)
-            send({ toolResult: { id: tc.id, name: exec.name, ok: exec.ok, result: exec.result } })
-            pending.messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(exec.result) })
-          } else {
-            nextApproval.push(tc)
-          }
-        }
-        if (nextApproval.length > 0) {
-          const nextId = randomUUID()
-          pendingToolApprovals.set(nextId, { ...pending, createdAt: Date.now(), calls: nextApproval, accumulatedText })
-          setTimeout(() => pendingToolApprovals.delete(nextId), 15 * 60 * 1000).unref?.()
-          send({
-            toolApproval: {
-              approvalId: nextId,
-              calls: nextApproval.map((tc) => ({ id: tc.id, name: tc.function.name, args: parseToolArgs(tc.function.arguments) })),
-            },
-          })
-          return
+      for (const tc of pending.calls) {
+        const args = parseToolArgs(tc.function.arguments)
+        send({ toolCall: { id: tc.id, name: tc.function.name, args, auto: false } })
+        if (decision === 'approve') {
+          const exec = await execPluginToolCall(pending.host, tc)
+          send({ toolResult: { id: tc.id, name: exec.name, ok: exec.ok, result: exec.result } })
+          pending.messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(exec.result) })
+        } else {
+          const denied = { ok: false, denied: true, error: '用户拒绝执行该工具' }
+          send({ toolResult: { id: tc.id, name: tc.function.name, ok: false, result: denied } })
+          pending.messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(denied) })
         }
       }
-      send({ done: true, text: accumulatedText, model: pending.ai.model, usage: lastUsage, finishReason: 'tool_turns' })
-      if (accumulatedText) await pending.saveTurn(accumulatedText).catch(() => {})
+      // Continue the agent loop using the same deduplicated loop and open SSE stream.
+      await continueToolChatLoop({
+        res,
+        send,
+        ai: pending.ai,
+        messages: pending.messages,
+        tools: pending.tools,
+        host: pending.host,
+        saveTurn: pending.saveTurn,
+        signal: disconnect.signal,
+        initialText: pending.accumulatedText || '',
+        initialUsage: pending.lastUsage ?? null,
+        isClientGone: () => clientGone,
+        allowToolFallback: false,
+        skillMeta: pending.skillMeta ?? null,
+      })
     } finally {
+      finished = true
+      res.off?.('close', onClose)
       if (!res.writableEnded) res.end()
     }
+    return
   }
 
   /* ---------- STC ISP & Universal MCU Flasher routes ---------- */
@@ -3391,6 +4014,8 @@ async function handleApi(req, res, url) {
     statOrNull,
     getActiveFlash: () => activeFlash,
     setActiveFlash: (next) => { activeFlash = next },
+    serialMonitor,
+    pipelineHistory,
   })
   if (flashHandled) return
 
@@ -3454,14 +4079,21 @@ let closePromise = null
 /** Graceful in-process shutdown for Electron; plain CLI users never call it. */
 export function closeServer() {
   if (closePromise) return closePromise
-  closePromise = new Promise((resolve) => {
-    try {
-      server.close(() => resolve())
-      // An SSE response can otherwise keep the event loop alive after Quit.
-      server.closeAllConnections?.()
-    } catch {
-      resolve()
-    }
-  })
+  closePromise = (async () => {
+    await Promise.allSettled([
+      Promise.resolve(serialMonitor?.close?.()),
+      Promise.resolve(uvscClient?.close?.()),
+      Promise.resolve(disposeUpdater()),
+    ])
+    await new Promise((resolve) => {
+      try {
+        server.close(() => resolve())
+        // An SSE response can otherwise keep the event loop alive after Quit.
+        server.closeAllConnections?.()
+      } catch {
+        resolve()
+      }
+    })
+  })()
   return closePromise
 }

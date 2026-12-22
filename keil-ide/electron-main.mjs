@@ -28,7 +28,7 @@ if (!app.requestSingleInstanceLock()) {
 }
 app.on('second-instance', () => {
   const [win] = BrowserWindow.getAllWindows()
-  if (!win) return
+  if (!win || win.isDestroyed()) return
   if (win.isMinimized()) win.restore()
   win.focus()
 })
@@ -47,6 +47,14 @@ if (app.isPackaged) {
 
 // Start the HTTP host in this process (top-level await so the window never races it).
 const host = await import('./server.mjs')
+await Promise.resolve(
+  host.initUpdater?.({
+    isPackaged: app.isPackaged,
+    currentVersion: app.getVersion?.(),
+  }),
+).catch((error) => {
+  process.stderr.write(`8051 Studio: updater init failed: ${error?.message ?? error}\n`)
+})
 
 /** Wait until the host answers, so the window never shows a connection error. */
 async function waitForHost(timeoutMs = 20000) {
@@ -128,7 +136,9 @@ app.on('before-quit', (event) => {
   if (quitting) return
   event.preventDefault()
   quitting = true
-  Promise.resolve(host.closeServer?.())
-    .catch((error) => process.stderr.write(`8051 Studio: host close failed: ${error.message}\n`))
+  Promise.resolve(host.disposeUpdater?.())
+    .catch((error) => process.stderr.write(`8051 Studio: updater dispose failed: ${error?.message ?? error}\n`))
+    .then(() => host.closeServer?.())
+    .catch((error) => process.stderr.write(`8051 Studio: host close failed: ${error?.message ?? error}\n`))
     .finally(() => app.quit())
 })

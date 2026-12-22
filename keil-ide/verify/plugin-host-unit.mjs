@@ -4,7 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -171,7 +171,7 @@ test('plugin lifecycle: config, inject, disable, duplicate rollback and disposal
   await assert.rejects(() => host.callTool('test_echo', { value: 'hi' }), (error) => error.code === 'HOST_DISPOSED')
 })
 
-test('built-in plugins register seven tools and honour config overrides', async () => {
+test('built-in plugins register 27 tools across 10 plugins and honour config overrides', async () => {
   const host = createPluginHost({
     plugins: BUILTIN_PLUGINS,
     config: {
@@ -179,8 +179,9 @@ test('built-in plugins register seven tools and honour config overrides', async 
       'keil-timer-calc': { defaultTimerFoscMHz: 11.0592 },
     },
   })
+  assert.equal(host.listPlugins().length, 10)
   assert.deepEqual(host.listPlugins().map((plugin) => plugin.status), [
-    'active', 'active', 'active', 'active', 'active', 'active',
+    'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active',
   ])
   assert.deepEqual(host.listTools().map((tool) => tool.name), [
     'keil_build',
@@ -190,7 +191,32 @@ test('built-in plugins register seven tools and honour config overrides', async 
     'keil_timer_calc',
     'keil_sfr_lookup',
     'keil_pipeline_run',
+    'keil_pipeline_history',
+    'keil_read_file',
+    'keil_write_file',
+    'keil_patch_file',
+    'keil_grep',
+    'keil_debug_status',
+    'keil_debug_read',
+    'keil_debug_connect',
+    'keil_debug_session',
+    'keil_debug_control',
+    'keil_debug_breakpoint',
+    'keil_debug_write',
+    'keil_serial_status',
+    'keil_serial_open',
+    'keil_serial_read',
+    'keil_serial_send',
+    'keil_serial_close',
+    'keil_proteus_status',
+    'keil_proteus_inspect',
+    'keil_proteus_run',
   ])
+  for (const tool of host.listTools()) {
+    for (const [propName, propSchema] of Object.entries(tool.parameters?.properties ?? {})) {
+      assert.equal(typeof propSchema.type, 'string', `${tool.name}.${propName} must use single string type`)
+    }
+  }
   const lint = await host.callTool('keil_lint_c51', {
     source: '#include <reg51.h>\nvoid main(){ EA = 1; using 4; SCON = 0x50; P3 = 0x00; }',
     filePath: 'main.c',
@@ -214,6 +240,221 @@ test('built-in plugins register seven tools and honour config overrides', async 
 
   const pipelinePlugin = host.listPlugins().find((plugin) => plugin.name === 'keil-pipeline')
   assert.equal(pipelinePlugin.config.defaultDryRun, true)
+  host.dispose()
+})
+
+test('keil-workspace plugin reads, writes, patches with backups, rejects out-of-bounds, and honours live context', async () => {
+  const sandbox = await mkdtemp(join(tmpdir(), 'keil-ws-plugin-'))
+  const projA = join(sandbox, 'proj-a')
+  const projB = join(sandbox, 'proj-b')
+  const uvprojA = join(projA, 'blink.uvproj')
+  try {
+    await writeFile(join(sandbox, 'outside.txt'), 'secret', 'utf8')
+    const hostStandalone = createPluginHost({ plugins: BUILTIN_PLUGINS })
+
+    // Missing projectDir/project fails cleanly.
+    const noRoot = await hostStandalone.callTool('keil_read_file', { path: 'main.c' })
+    assert.equal(noRoot.ok, false)
+    assert.equal(noRoot.code, 'PATH_OUT_OF_BOUNDS')
+
+    // Write + overwrite backup + patch + out-of-bounds rejection via explicit projectDir.
+    const firstWrite = await hostStandalone.callTool('keil_write_file', {
+      projectDir: projA,
+      path: 'main.c',
+      text: '\uFEFFvoid main(void) {\n  int x = 1;\n}\n',
+    }).catch(() => null)
+    // projA doesn't exist yet -> create it first
+    assert.equal(firstWrite?.ok, false)
+
+    const { mkdir } = await import('node:fs/promises')
+    await mkdir(projA, { recursive: true })
+    await mkdir(projB, { recursive: true })
+    await writeFile(uvprojA, '<Project><Targets><Target><OutputName>blink</OutputName></Target></Targets></Project>', 'utf8')
+
+    const created = await hostStandalone.callTool('keil_write_file', {
+      projectDir: projA,
+      path: 'main.c',
+      text: '\uFEFFvoid main(void) {\n  int x = 1;\n}\n',
+    })
+    assert.equal(created.ok, true)
+    assert.equal(created.created, true)
+    assert.equal(created.bomFree, true)
+    assert.equal(created.backup, '')
+
+    const readBack = await hostStandalone.callTool('keil_read_file', {
+      project: uvprojA,
+      path: 'main.c',
+    })
+    assert.equal(readBack.ok, true)
+    assert.equal(readBack.bomFree, true)
+    assert.match(readBack.text, /int x = 1;/)
+
+    const patched = await hostStandalone.callTool('keil_patch_file', {
+      project: uvprojA,
+      path: 'main.c',
+      edits: [{ oldText: 'int x = 1;', newText: 'int x = 42;' }],
+    })
+    assert.equal(patched.ok, true)
+    assert.equal(patched.applied, 1)
+    assert.ok(patched.backup)
+    const backups = await readdir(join(projA, '.backups'))
+    assert.equal(backups.length, 1)
+
+    const oobWrite = await hostStandalone.callTool('keil_write_file', {
+      projectDir: projA,
+      path: '../outside.txt',
+      text: 'pwned',
+    })
+    assert.equal(oobWrite.ok, false)
+    assert.equal(oobWrite.code, 'PATH_OUT_OF_BOUNDS')
+    assert.equal(await readFile(join(sandbox, 'outside.txt'), 'utf8'), 'secret')
+
+    const oobRead = await hostStandalone.callTool('keil_read_file', {
+      projectDir: projA,
+      path: '../outside.txt',
+    })
+    assert.equal(oobRead.ok, false)
+    assert.equal(oobRead.code, 'PATH_OUT_OF_BOUNDS')
+
+    const grepHit = await hostStandalone.callTool('keil_grep', {
+      project: uvprojA,
+      query: '42',
+    })
+    assert.equal(grepHit.ok, true)
+    assert.equal(grepHit.totalMatches, 1)
+    assert.equal(grepHit.results[0].relativePath, 'main.c')
+    hostStandalone.dispose()
+
+    // Live workspace service context switches dynamically without rebuilding host.
+    let activeCtx = {
+      project: uvprojA,
+      projectDir: projA,
+      backup: { enabled: true, dir: '' },
+      readRoots: [projA],
+    }
+    const hostLive = createPluginHost({
+      plugins: BUILTIN_PLUGINS,
+      services: { workspace: { getContext: () => activeCtx } },
+    })
+    const readA = await hostLive.callTool('keil_read_file', { path: 'main.c' })
+    assert.equal(readA.ok, true)
+    assert.match(readA.text, /int x = 42;/)
+
+    activeCtx = {
+      project: '',
+      projectDir: projB,
+      backup: { enabled: false, dir: '' },
+      readRoots: [projB],
+    }
+    await hostLive.callTool('keil_write_file', { path: 'sub.c', text: 'void f(void) {}\n' })
+    const readB = await hostLive.callTool('keil_read_file', { path: 'sub.c' })
+    assert.equal(readB.ok, true)
+    assert.equal(readB.text, 'void f(void) {}\n')
+    hostLive.dispose()
+  } finally {
+    await rm(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('keil-debug plugin works standalone for status and delegates all 7 tools to injected debug client', async () => {
+  const standalone = createPluginHost({ plugins: BUILTIN_PLUGINS })
+  const statusStandalone = await standalone.callTool('keil_debug_status', {})
+  assert.equal(statusStandalone.ok, true)
+  assert.equal(statusStandalone.connected, false)
+  assert.equal(typeof statusStandalone.discovery.found, 'boolean')
+  standalone.dispose()
+
+  const calls = []
+  const bps = [{ tickMark: 7, expression: 'main.c\\12', address: '0x0010' }]
+  const mockClient = {
+    getSnapshot: () => ({ connected: true, started: true, mode: 'auto', port: 4823, projectFile: 'blink.uvproj', breakpoints: bps }),
+    listBreakpoints: () => bps,
+    getStatus: async () => { calls.push(['getStatus']); return { running: false, pc: '0x0010' } },
+    connect: async (opts) => { calls.push(['connect', opts]); return { state: 'connected', ...opts } },
+    reconnect: async (opts) => { calls.push(['reconnect', opts]); return { state: 'reconnected', ...opts } },
+    disconnect: async () => { calls.push(['disconnect']); return { state: 'disconnected' } },
+    enterDebug: async () => { calls.push(['enterDebug']); return { debug: true } },
+    exitDebug: async () => { calls.push(['exitDebug']); return { debug: false } },
+    run: async () => { calls.push(['run']); return { running: true } },
+    stop: async () => { calls.push(['stop']); return { running: false } },
+    reset: async () => { calls.push(['reset']); return { pc: '0x0000' } },
+    stepInstruction: async () => { calls.push(['stepInstruction']); return { pc: '0x0002' } },
+    stepOver: async () => { calls.push(['stepOver']); return { pc: '0x0005' } },
+    setBreakpoint: async (opts) => { calls.push(['setBreakpoint', opts]); return { tick_mark: 8, expression: opts.expression } },
+    clearBreakpoint: async (opts) => { calls.push(['clearBreakpoint', opts]); return { cleared: opts.tickMark } },
+    readVariable: async (opts) => { calls.push(['readVariable', opts]); return { name: opts.variable, value: 10 } },
+    readVariables: async (opts) => { calls.push(['readVariables', opts]); return { variables: opts.variables } },
+    readRegister: async (opts) => { calls.push(['readRegister', opts]); return { register: opts.register, value: '0xAA' } },
+    readRegisters: async () => { calls.push(['readRegisters']); return { count: 1, registers: [{ name: 'A', value: '0xAA' }] } },
+    readMemory: async (opts) => { calls.push(['readMemory', opts]); return { address: opts.address, bytes: [1, 2] } },
+    evalExpression: async (opts) => { calls.push(['evalExpression', opts]); return { status_ok: true, value: 42 } },
+    writeRegister: async (opts) => { calls.push(['writeRegister', opts]); return { register: opts.register, value: opts.value } },
+    writeMemory: async (opts) => { calls.push(['writeMemory', opts]); return { address: opts.address, bytes: opts.bytes } },
+    writeVariable: async (opts) => { calls.push(['writeVariable', opts]); return { variable: opts.variable, bytes: [0x12, 0x34] } },
+  }
+
+  const host = createPluginHost({
+    plugins: BUILTIN_PLUGINS,
+    services: { debug: { getClient: () => mockClient } },
+  })
+
+  const st = await host.callTool('keil_debug_status', {})
+  assert.equal(st.ok, true)
+  assert.equal(st.connected, true)
+  assert.equal(st.executionStatus.pc, '0x0010')
+  assert.equal(st.breakpoints.length, 1)
+
+  await host.callTool('keil_debug_connect', { mode: 'auto', projectFile: 'blink.uvproj' })
+  await host.callTool('keil_debug_connect', { action: 'reconnect', port: 4823 })
+  await host.callTool('keil_debug_connect', { action: 'disconnect' })
+  await host.callTool('keil_debug_session', { action: 'enter' })
+  await host.callTool('keil_debug_session', { action: 'exit' })
+  await host.callTool('keil_debug_control', { action: 'run' })
+  await host.callTool('keil_debug_control', { action: 'stop' })
+  await host.callTool('keil_debug_control', { action: 'reset' })
+  await host.callTool('keil_debug_control', { action: 'stepInstruction' })
+  await host.callTool('keil_debug_control', { action: 'stepOver' })
+  await host.callTool('keil_debug_breakpoint', { action: 'set', expression: 'main.c\\15' })
+  const bpList = await host.callTool('keil_debug_breakpoint', { action: 'list' })
+  assert.equal(bpList.breakpoints.length, 1)
+  await host.callTool('keil_debug_breakpoint', { action: 'clear', tickMark: 7 })
+  await host.callTool('keil_debug_read', { kind: 'variable', variable: 'cnt' })
+  await host.callTool('keil_debug_read', { kind: 'variables', variables: ['cnt', 'flag'] })
+  await host.callTool('keil_debug_read', { kind: 'register', register: 'A' })
+  await host.callTool('keil_debug_read', { kind: 'registers' })
+  await host.callTool('keil_debug_read', { kind: 'memory', address: '0x010000', length: 4 })
+  await host.callTool('keil_debug_read', { kind: 'expression', expression: 'P1' })
+  await host.callTool('keil_debug_write', { kind: 'register', register: 'R0', value: '0x55' })
+  await host.callTool('keil_debug_write', { kind: 'memory', address: '0x010000', bytes: [0x12, 0x34] })
+  await host.callTool('keil_debug_write', { kind: 'variable', variable: 'cnt', value: '0x1234' })
+
+  const writeVarCall = calls.find((entry) => entry[0] === 'writeVariable')
+  assert.equal(writeVarCall[1].size, undefined)
+  assert.deepEqual(calls.map((entry) => entry[0]), [
+    'getStatus',
+    'connect',
+    'reconnect',
+    'disconnect',
+    'enterDebug',
+    'exitDebug',
+    'run',
+    'stop',
+    'reset',
+    'stepInstruction',
+    'stepOver',
+    'setBreakpoint',
+    'clearBreakpoint',
+    'readVariable',
+    'readVariables',
+    'readRegister',
+    'readRegisters',
+    'readMemory',
+    'evalExpression',
+    'writeRegister',
+    'writeMemory',
+    'writeVariable',
+  ])
+  host.dispose()
 })
 
 test('external plugin files load opt-in and broken files are reported as failures', async () => {
@@ -273,9 +514,9 @@ test('HTTP: /api/plugins, /api/tools and /api/tools/call use the built-in host',
     const list = await (await fetch(`${base}/api/plugins`)).json()
     assert.equal(list.ok, true)
     assert.equal(list.apiVersion, 1)
-    assert.equal(list.counts.plugins, 6)
-    assert.equal(list.counts.active, 6)
-    assert.equal(list.counts.tools, 7)
+    assert.equal(list.counts.plugins, 10)
+    assert.equal(list.counts.active, 10)
+    assert.equal(list.counts.tools, 27)
     assert.equal(list.plugins.find((plugin) => plugin.name === 'keil-c51-lint').config.maxDiagnostics, 1)
     const buildTool = list.tools.find((tool) => tool.name === 'keil_build')
     assert.equal(buildTool.parameters.properties.project.type, 'string')
@@ -305,6 +546,45 @@ test('HTTP: /api/plugins, /api/tools and /api/tools/call use the built-in host',
     })
     assert.equal(unknown.status, 404)
     assert.equal((await unknown.json()).code, 'TOOL_NOT_FOUND')
+
+    // Serial plugin is wired to the server's live serialMonitor service through /api/tools/call.
+    const serialStatusRes = await fetch(`${base}/api/tools/call`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'keil_serial_status', args: {} }),
+    })
+    assert.equal(serialStatusRes.status, 200)
+    const serialStatus = await serialStatusRes.json()
+    assert.equal(serialStatus.ok, true)
+    assert.equal(serialStatus.result.ok, true)
+    assert.ok(Array.isArray(serialStatus.result.ports))
+    assert.equal(typeof serialStatus.result.connected, 'boolean')
+    assert.equal(typeof serialStatus.result.busyFlash, 'boolean')
+
+    const serialReadRes = await fetch(`${base}/api/tools/call`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'keil_serial_read', args: { limit: 10, sinceTs: 0, waitMs: 0 } }),
+    })
+    assert.equal(serialReadRes.status, 200)
+    const serialRead = await serialReadRes.json()
+    assert.equal(serialRead.ok, true)
+    assert.equal(serialRead.result.ok, true)
+    assert.ok(Array.isArray(serialRead.result.lines))
+    assert.equal(typeof serialRead.result.lastTs, 'number')
+
+    // Proteus plugin is wired to the server's proteus service (proteus-bridge link + PDS/Python probe).
+    const proteusStatusRes = await fetch(`${base}/api/tools/call`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'keil_proteus_status', args: {} }),
+    })
+    assert.equal(proteusStatusRes.status, 200)
+    const proteusStatus = await proteusStatusRes.json()
+    assert.equal(proteusStatus.ok, true)
+    assert.equal(proteusStatus.result.ok, true)
+    assert.equal(typeof proteusStatus.result.linked, 'boolean')
+    assert.equal(typeof proteusStatus.result.pdsAvailable, 'boolean')
 
     const badArgs = await fetch(`${base}/api/tools/call`, {
       method: 'POST',
@@ -346,4 +626,137 @@ test('packaging engine list includes the new plugin host modules', async () => {
   const pkg = await readFile(join(root, 'tools', 'package.mjs'), 'utf8')
   assert.match(pkg, /'keil-plugin-host\.mjs'/)
   assert.match(pkg, /'keil-builtin-plugins\.mjs'/)
+  assert.match(pkg, /'keil-firmware-verify\.mjs'/)
+  assert.match(pkg, /'keil-proteus-bridge\.mjs'/)
+})
+
+test('keil-proteus plugin exposes 3 tools backed by injected proteus service and degrades cleanly', async () => {
+  const calls = []
+  const fakeProteus = {
+    status: async () => {
+      calls.push('status')
+      return { ok: true, linked: true, root: 'D:\\program\\proteus-bridge', cliPath: 'cli.mjs', hasMcp: true, pdsAvailable: true, pdsPath: 'PDS.EXE', python: 'python', friendlyMessage: 'ok' }
+    },
+    inspect: async ({ project }) => {
+      calls.push(['inspect', project])
+      return { ok: true, clock: '12000000', programFile: 'led.hex', mcus: [{ component: 'U1' }] }
+    },
+    run: async (args) => {
+      calls.push(['run', args.project, args.firmware, args.seconds, args.log])
+      return {
+        ok: true,
+        exit_code: 0,
+        firmware: { ref: args.mcu || 'U1', property: 'PROGRAM', path: args.firmware, applied: true, in_netlist: true },
+        simulation: { started: true, stopped: true, ran_wall_seconds: args.seconds },
+        log: { count: 1, lines: ['Loading HEX file'] },
+      }
+    },
+  }
+  const host = createPluginHost({ plugins: BUILTIN_PLUGINS, services: { proteus: fakeProteus } })
+  try {
+    const status = await host.callTool('keil_proteus_status', {})
+    assert.equal(status.ok, true)
+    assert.equal(status.linked, true)
+    const inspected = await host.callTool('keil_proteus_inspect', { project: 'board.pdsprj' })
+    assert.equal(inspected.clock, '12000000')
+    const ran = await host.callTool('keil_proteus_run', {
+      project: 'board.pdsprj',
+      firmware: 'app.hex',
+      mcu: 'U1',
+      seconds: 2,
+      log: true,
+    })
+    assert.equal(ran.ok, true)
+    assert.equal(ran.firmware.applied, true)
+    assert.equal(ran.log.count, 1)
+    assert.deepEqual(calls, [
+      'status',
+      ['inspect', 'board.pdsprj'],
+      ['run', 'board.pdsprj', 'app.hex', 2, true],
+    ])
+  } finally {
+    host.dispose()
+  }
+
+  const standalone = createPluginHost({ plugins: BUILTIN_PLUGINS })
+  try {
+    const unavailable = await standalone.callTool('keil_proteus_status', {})
+    assert.equal(unavailable.ok, false)
+    assert.equal(unavailable.code, 'PROTEUS_UNAVAILABLE')
+  } finally {
+    standalone.dispose()
+  }
+})
+
+test('keil-serial plugin exposes 5 tools backed by injected serial service and degrades cleanly', async () => {
+  const calls = []
+  const fakeSerial = {
+    status: async () => {
+      calls.push('status')
+      return { ok: true, connected: false, ports: ['COM3'], hasPorts: true, statusCode: 'ready', friendlyMessage: 'ok', busyFlash: false, canOpen: true }
+    },
+    open: async ({ port, baudRate }) => {
+      calls.push(['open', port, baudRate])
+      return { ok: true, connected: true, port, baudRate }
+    },
+    read: async ({ limit, sinceTs, waitMs }) => {
+      calls.push(['read', limit, sinceTs, waitMs])
+      return { ok: true, connected: true, port: 'COM3', baudRate: 115200, total: 1, returned: 1, lines: [{ ts: 100, source: 'rx', text: 'boot ok' }], lastTs: 100 }
+    },
+    send: async ({ text, appendNewline }) => {
+      calls.push(['send', text, appendNewline])
+      return { ok: true, bytes: 4 }
+    },
+    close: async () => {
+      calls.push('close')
+      return { ok: true, connected: false, port: '', baudRate: 115200 }
+    },
+  }
+  const host = createPluginHost({ plugins: BUILTIN_PLUGINS, services: { serial: fakeSerial } })
+  try {
+    assert.equal((await host.callTool('keil_serial_status', {})).ok, true)
+    assert.equal((await host.callTool('keil_serial_open', { port: 'COM3', baudRate: 115200 })).connected, true)
+    const read = await host.callTool('keil_serial_read', { limit: 50, sinceTs: 0, waitMs: 10 })
+    assert.equal(read.lines[0].text, 'boot ok')
+    assert.equal(read.lastTs, 100)
+    const sent = await host.callTool('keil_serial_send', { text: 'AT', appendNewline: false })
+    assert.equal(sent.ok, true)
+    assert.equal((await host.callTool('keil_serial_close', {})).connected, false)
+    assert.deepEqual(calls, [
+      'status',
+      ['open', 'COM3', 115200],
+      ['read', 50, 0, 10],
+      ['send', 'AT', false],
+      'close',
+    ])
+  } finally {
+    host.dispose()
+  }
+
+  const standalone = createPluginHost({ plugins: BUILTIN_PLUGINS })
+  try {
+    const unavailable = await standalone.callTool('keil_serial_status', {})
+    assert.equal(unavailable.ok, false)
+    assert.equal(unavailable.code, 'SERIAL_UNAVAILABLE')
+  } finally {
+    standalone.dispose()
+  }
+
+  const failing = createPluginHost({
+    plugins: BUILTIN_PLUGINS,
+    services: {
+      serial: {
+        open: async () => {
+          throw new Error('COM3 busy')
+        },
+      },
+    },
+  })
+  try {
+    const err = await failing.callTool('keil_serial_open', { port: 'COM3' })
+    assert.equal(err.ok, false)
+    assert.match(err.error, /COM3 busy/)
+  } finally {
+    failing.dispose()
+  }
 })

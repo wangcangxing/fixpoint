@@ -11,13 +11,18 @@
  * one string — never `["string", "null"]`. Optional fields are simply omitted from
  * `required` and use `""` / `-1` sentinels where a value is needed.
  */
-import { buildProject, inspectToolchain, makeNodeRunner } from './keil-core.mjs'
+import { isAbsolute, resolve } from 'node:path'
+import { buildProject, inspectToolchain, makeNodeRunner, readProjectInfo } from './keil-core.mjs'
 import { lintC51Source } from './keil-sfr-lint.mjs'
 import { analyzeProjectMemory } from './keil-memory-map.mjs'
 import { calcTimer0Reload, calcUart1Reload } from './keil-timer-calc.mjs'
 import { CORE_8051_HEADER, lookupSfr, parseSfrHeader } from './keil-sfr-lookup.mjs'
 import { loadDeviceLibrary, readDeviceHeader } from './keil-devices.mjs'
 import { resolvePipelineFlasherDir, runBuildFlashPipeline } from './keil-pipeline.mjs'
+import { comparePipelineRuns } from './keil-pipeline-history.mjs'
+import { patchWorkspaceFile, readWorkspaceFile, writeWorkspaceFile } from './keil-workspace-tools.mjs'
+import { searchProjectFiles } from './keil-search.mjs'
+import { createUvscClient, discoverUvscMcp } from './keil-uvsc.mjs'
 
 const BUILD_CONFIG = {
   uv4Path: {
@@ -290,11 +295,16 @@ const pipelinePlugin = {
       default: '',
       description: 'Optional universal-flasher installation directory; empty = auto-discover.',
     },
+    proteusDir: {
+      type: 'string',
+      default: '',
+      description: 'Optional proteus-bridge directory; empty = auto-discover.',
+    },
   },
   apply(ctx, config) {
     ctx.tools.register({
       name: 'keil_pipeline_run',
-      description: 'Inspect project → build → verify hex artifact → flash (dry-run by default), returning a JSON + Markdown report.',
+      description: 'Inspect project → build → verify hex artifact → flash → optional serial capture → read-back verify chip memory (with linker-map symbol location) → optional Proteus simulation + netlist analysis (dry-run by default), returning a JSON + Markdown report.',
       parameters: {
         type: 'object',
         properties: {
@@ -305,13 +315,46 @@ const pipelinePlugin = {
           baud: { type: 'number', description: 'Serial/flash baud rate.' },
           dryRun: { type: 'boolean', description: 'Override the plugin defaultDryRun value.' },
           skipBuild: { type: 'boolean', default: false, description: 'Skip the UV4 build stage.' },
+          verify: {
+            type: 'boolean',
+            default: true,
+            description: 'After a real flash, read the chip back and compare with the artifact (auto-skipped for modes without read support or in dry-run).',
+          },
+          serialCapture: {
+            type: 'boolean',
+            default: false,
+            description: 'After a real flash, open the serial port, capture the boot log window, then close it (skipped in dry-run).',
+          },
+          serialPort: {
+            type: 'string',
+            default: '',
+            description: 'Serial port for the capture window (e.g. COM5); empty = the flash port.',
+          },
+          serialBaud: { type: 'number', description: 'Serial capture baud rate (default: baud or 115200).' },
+          serialDurationMs: {
+            type: 'number',
+            default: 1500,
+            min: 0,
+            max: 60000,
+            description: 'Serial capture window in milliseconds.',
+          },
+          serialMaxLines: {
+            type: 'integer',
+            default: 200,
+            min: 1,
+            max: 2000,
+            description: 'Maximum serial lines kept in the report.',
+          },
+          proteus: { type: 'string', default: '', description: 'Optional .pdsprj project to simulate on an isolated hidden Proteus instance after build/flash.' },
+          proteusSeconds: { type: 'number', default: 3, min: 0, max: 300, description: 'Proteus wall-clock simulation seconds (0 = open + optional netlist only).' },
+          simulate: { type: 'boolean', default: true, description: 'Run the Proteus simulation stage when proteus is provided.' },
         },
         additionalProperties: false,
       },
       execute: async (args) => {
         const mode = String(args.mode ?? '').trim() || config.defaultMode || 'c51'
         const dryRun = args.dryRun === undefined ? config.defaultDryRun !== false : args.dryRun
-        return runBuildFlashPipeline({
+        const report = await runBuildFlashPipeline({
           project: args.project,
           filePath: args.filePath,
           mode,
@@ -319,10 +362,707 @@ const pipelinePlugin = {
           baud: args.baud,
           dryRun,
           skipBuild: args.skipBuild,
+          verify: args.verify,
+          serialCapture: args.serialCapture,
+          serialPort: args.serialPort,
+          serialBaud: args.serialBaud,
+          serialDurationMs: args.serialDurationMs,
+          serialMaxLines: args.serialMaxLines,
+          serialCaptureRunner:
+            typeof ctx.serial?.capture === 'function' ? (opts) => ctx.serial.capture(opts) : undefined,
+          proteus: args.proteus,
+          proteusSeconds: args.proteusSeconds,
+          simulate: args.simulate,
           overrideDir: config.universalDir || resolvePipelineFlasherDir(),
+          proteusDir: config.proteusDir || '',
           run: makeNodeRunner(),
         })
+        if (typeof ctx.history?.save === 'function') {
+          const saved = await ctx.history
+            .save(report, {
+              project: String(args.project ?? '').trim(),
+              port: String(args.port ?? '').trim(),
+            })
+            .catch(() => null)
+          if (saved?.id) report.runId = saved.id
+        }
+        return report
       },
+    })
+
+    ctx.tools.register({
+      name: 'keil_pipeline_history',
+      description: 'List, fetch or compare saved pipeline runs (build → flash → verify → simulate history persisted under ~/.keil-ai/pipeline-runs).',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['list', 'get', 'compare'],
+            default: 'list',
+            description: 'list = newest summaries; get = full run by id; compare = diff two summaries by idA/idB.',
+          },
+          id: { type: 'string', default: '', description: 'Run id for action=get.' },
+          idA: { type: 'string', default: '', description: 'Older run id for action=compare.' },
+          idB: { type: 'string', default: '', description: 'Newer run id for action=compare.' },
+          limit: { type: 'integer', default: 20, min: 1, max: 200, description: 'Maximum runs returned by action=list.' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const history = ctx.history
+        if (!history || typeof history.list !== 'function') {
+          return { ok: false, code: 'HISTORY_UNAVAILABLE', error: '流水线历史服务未初始化' }
+        }
+        const action = String(args.action ?? 'list')
+        try {
+          if (action === 'get') {
+            const run = await history.get(String(args.id ?? ''))
+            return run ? { ok: true, run } : { ok: false, code: 'RUN_NOT_FOUND', error: `未找到运行记录: ${args.id}` }
+          }
+          if (action === 'compare') {
+            const a = await history.get(String(args.idA ?? ''))
+            const b = await history.get(String(args.idB ?? ''))
+            if (!a || !b) {
+              return { ok: false, code: 'RUN_NOT_FOUND', error: 'compare 需要两条存在的运行记录 idA / idB' }
+            }
+            const diff = comparePipelineRuns(a, b)
+            return { ok: true, identical: diff.ok === true, changes: diff.changes || [] }
+          }
+          const runs = await history.list({ limit: Number(args.limit) || 20 })
+          return { ok: true, count: runs.length, runs }
+        } catch (error) {
+          return { ok: false, error: error?.message || String(error) }
+        }
+      },
+    })
+  },
+}
+
+function sameDirPath(left, right) {
+  if (!left || !right) return false
+  const a = resolve(String(left))
+  const b = resolve(String(right))
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
+async function resolveWorkspaceContext(ctx, config, args = {}) {
+  const live = (typeof ctx.workspace?.getContext === 'function' ? await ctx.workspace.getContext() : null) || {}
+  const explicitDir = String(args.projectDir ?? '').trim()
+  const explicitProject = String(args.project ?? '').trim()
+
+  let projectDir = ''
+  let readRoots = []
+
+  if (explicitDir) {
+    projectDir = explicitDir
+    if (sameDirPath(explicitDir, live.projectDir) && Array.isArray(live.readRoots)) {
+      readRoots = live.readRoots
+    }
+  } else if (explicitProject) {
+    let info
+    try {
+      info = await readProjectInfo(explicitProject)
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'PROJECT_READ_ERROR',
+        error: `无法读取工程文件 ${explicitProject}: ${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+    projectDir = info.projectDir
+    const includes = (info.includePaths ?? []).map((part) => (isAbsolute(part) ? part : resolve(info.projectDir, part)))
+    const liveRoots = sameDirPath(info.projectDir, live.projectDir) && Array.isArray(live.readRoots) ? live.readRoots : []
+    readRoots = [...new Set([...liveRoots, ...includes])]
+  } else {
+    projectDir = String(live.projectDir ?? '').trim()
+    readRoots = Array.isArray(live.readRoots) ? live.readRoots : []
+    if (!projectDir && live.project) {
+      try {
+        const info = await readProjectInfo(String(live.project).trim())
+        projectDir = info.projectDir
+        if (readRoots.length === 0) {
+          readRoots = (info.includePaths ?? []).map((part) => (isAbsolute(part) ? part : resolve(info.projectDir, part)))
+        }
+      } catch {
+        // Ignore stale live.project; keil-workspace-tools will report missing projectDir.
+      }
+    }
+  }
+
+  const backup = live.backup && typeof live.backup === 'object'
+    ? { enabled: live.backup.enabled !== false, dir: String(live.backup.dir ?? '').trim() }
+    : { enabled: config.backupEnabled !== false, dir: String(config.backupDir ?? '').trim() }
+
+  return { ok: true, projectDir, readRoots, backup }
+}
+
+const workspacePlugin = {
+  name: 'keil-workspace',
+  description: 'Workspace-scoped file read, write and atomic patch tools with path-containment guards and pre-write backups.',
+  inject: ['tools'],
+  Config: {
+    backupEnabled: {
+      type: 'boolean',
+      default: true,
+      description: 'Create pre-write backups before overwriting or patching existing files.',
+    },
+    backupDir: {
+      type: 'string',
+      default: '',
+      description: 'Optional backup folder; empty = <projectDir>/.backups.',
+    },
+  },
+  apply(ctx, config) {
+    ctx.tools.register({
+      name: 'keil_read_file',
+      description: 'Read a UTF-8 file inside the active project directory or allowed read roots.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'File path relative to projectDir (or absolute path inside project/readRoots).' },
+          project: { type: 'string', default: '', description: 'Optional .uvproj path when workspace service is absent.' },
+          projectDir: { type: 'string', default: '', description: 'Optional project directory override.' },
+        },
+        required: ['path'],
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const ws = await resolveWorkspaceContext(ctx, config, args)
+        if (!ws.ok) return ws
+        return readWorkspaceFile({
+          projectDir: ws.projectDir,
+          path: args.path,
+          readRoots: ws.readRoots,
+        })
+      },
+    })
+
+    ctx.tools.register({
+      name: 'keil_write_file',
+      description: 'Write UTF-8 text (BOM-free) to a file inside the project directory, creating a pre-write backup first if the file exists.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Target file path relative to projectDir (or absolute path inside projectDir).' },
+          text: { type: 'string', description: 'Complete UTF-8 file content to write.' },
+          project: { type: 'string', default: '', description: 'Optional .uvproj path when workspace service is absent.' },
+          projectDir: { type: 'string', default: '', description: 'Optional project directory override.' },
+        },
+        required: ['path', 'text'],
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const ws = await resolveWorkspaceContext(ctx, config, args)
+        if (!ws.ok) return ws
+        return writeWorkspaceFile({
+          projectDir: ws.projectDir,
+          path: args.path,
+          text: args.text,
+          backup: ws.backup,
+        })
+      },
+    })
+
+    ctx.tools.register({
+      name: 'keil_patch_file',
+      description: 'Atomically validate and apply edits (oldText/newText or startLine/endLine) to an existing file inside the project directory with a pre-write backup.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Target file path relative to projectDir (or absolute path inside projectDir).' },
+          edits: {
+            type: 'array',
+            description: 'Ordered list of edits ({ oldText, newText, replaceAll? } or { startLine, endLine, newText }).',
+            items: {
+              type: 'object',
+              properties: {
+                oldText: { type: 'string', description: 'Exact text snippet to replace.' },
+                newText: { type: 'string', description: 'Replacement text.' },
+                replaceAll: { type: 'boolean', description: 'Replace every occurrence of oldText when true.' },
+                startLine: { type: 'integer', min: 1, description: '1-based start line for line-range replacement.' },
+                endLine: { type: 'integer', min: 1, description: '1-based end line (inclusive) for line-range replacement.' },
+              },
+              additionalProperties: false,
+            },
+          },
+          project: { type: 'string', default: '', description: 'Optional .uvproj path when workspace service is absent.' },
+          projectDir: { type: 'string', default: '', description: 'Optional project directory override.' },
+        },
+        required: ['path', 'edits'],
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const ws = await resolveWorkspaceContext(ctx, config, args)
+        if (!ws.ok) return ws
+        return patchWorkspaceFile({
+          projectDir: ws.projectDir,
+          path: args.path,
+          edits: args.edits,
+          backup: ws.backup,
+        })
+      },
+    })
+
+    ctx.tools.register({
+      name: 'keil_grep',
+      description: 'Read-only search across project source files (.c, .h, .a51, .s, .asm, .inc) by keyword or regular expression.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search keyword or regular expression.' },
+          isRegex: { type: 'boolean', default: false, description: 'Treat query as a regular expression when true.' },
+          caseSensitive: { type: 'boolean', default: false, description: 'Match case sensitively when true.' },
+          wholeWord: { type: 'boolean', default: false, description: 'Match whole words only when true.' },
+          maxMatches: { type: 'integer', default: 100, min: 1, max: 500, description: 'Maximum matches to return (1..500).' },
+          project: { type: 'string', default: '', description: 'Optional .uvproj path when workspace service is absent.' },
+          projectDir: { type: 'string', default: '', description: 'Optional project directory override.' },
+        },
+        required: ['query'],
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const ws = await resolveWorkspaceContext(ctx, config, args)
+        if (!ws.ok) return ws
+        return searchProjectFiles({
+          projectDir: ws.projectDir,
+          query: args.query,
+          isRegex: args.isRegex,
+          caseSensitive: args.caseSensitive,
+          wholeWord: args.wholeWord,
+          maxMatches: args.maxMatches,
+        })
+      },
+    })
+  },
+}
+
+const debugPlugin = {
+  name: 'keil-debug',
+  description: 'Keil µVision UVSOCK hardware/simulator debug control (connect, session, step/run, breakpoints, registers, memory, variables).',
+  inject: ['tools'],
+  Config: {
+    exePath: {
+      type: 'string',
+      default: '',
+      description: 'Optional explicit path to KeilUvscMcp.exe; empty = auto-discover.',
+    },
+  },
+  apply(ctx, config) {
+    let ownedClient = null
+    ctx.effect(() => {
+      if (ownedClient) {
+        const client = ownedClient
+        ownedClient = null
+        Promise.resolve(client.dispose?.() ?? client.close?.()).catch(() => {})
+      }
+    })
+
+    const getClient = () => {
+      const injected = ctx.debug?.getClient?.()
+      if (injected) return injected
+      if (!ownedClient) {
+        ownedClient = createUvscClient({ exePath: config.exePath || '' })
+      }
+      return ownedClient
+    }
+
+    ctx.tools.register({
+      name: 'keil_debug_status',
+      description: 'Inspect UVSOCK MCP bridge availability, connection state, breakpoints, and live target execution status when connected.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      execute: async () => {
+        const discovery = discoverUvscMcp(config.exePath || '')
+        const client = getClient()
+        const snapshot = client.getSnapshot?.() ?? {
+          started: false,
+          connected: false,
+          mode: '',
+          port: 0,
+          projectFile: '',
+          breakpoints: [],
+        }
+        const breakpoints = typeof client.listBreakpoints === 'function'
+          ? await Promise.resolve(client.listBreakpoints())
+          : (snapshot.breakpoints ?? [])
+        let executionStatus = null
+        let statusError = ''
+        if (snapshot.connected && typeof client.getStatus === 'function') {
+          try {
+            executionStatus = await client.getStatus()
+          } catch (error) {
+            statusError = error instanceof Error ? error.message : String(error)
+          }
+        }
+        return {
+          ok: true,
+          discovery,
+          available: discovery.found,
+          connected: Boolean(snapshot.connected),
+          started: Boolean(snapshot.started),
+          mode: snapshot.mode || '',
+          port: snapshot.port || 0,
+          projectFile: snapshot.projectFile || '',
+          breakpoints,
+          executionStatus,
+          ...(statusError ? { statusError } : {}),
+        }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'keil_debug_read',
+      description: 'Read a debug variable, multiple variables, register/SFR, all core registers, memory bytes, or evaluate a µVision expression.',
+      parameters: {
+        type: 'object',
+        properties: {
+          kind: {
+            type: 'string',
+            enum: ['variable', 'variables', 'register', 'registers', 'memory', 'expression'],
+            description: 'Target item type to inspect.',
+          },
+          variable: { type: 'string', default: '', description: 'C variable name (when kind is "variable").' },
+          variables: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'List of C variable names (when kind is "variables").',
+          },
+          register: { type: 'string', default: '', description: 'Register or SFR name (when kind is "register").' },
+          address: { type: 'string', default: '', description: 'Hex/space-prefixed address, e.g. 0x010000 (when kind is "memory").' },
+          length: { type: 'integer', default: 16, min: 1, max: 256, description: 'Number of bytes 1..256 (when kind is "memory").' },
+          expression: { type: 'string', default: '', description: 'µVision expression to evaluate (when kind is "expression").' },
+        },
+        required: ['kind'],
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const client = getClient()
+        let res
+        if (args.kind === 'variable') res = await client.readVariable({ variable: args.variable })
+        else if (args.kind === 'variables') res = await client.readVariables({ variables: args.variables })
+        else if (args.kind === 'register') res = await client.readRegister({ register: args.register })
+        else if (args.kind === 'registers') res = await client.readRegisters()
+        else if (args.kind === 'memory') res = await client.readMemory({ address: args.address, length: args.length })
+        else if (args.kind === 'expression') res = await client.evalExpression({ expression: args.expression })
+        return res && typeof res === 'object' && !Array.isArray(res)
+          ? { ok: true, ...res, kind: args.kind }
+          : { ok: true, kind: args.kind, result: res }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'keil_debug_connect',
+      description: 'Connect, disconnect, or reconnect to Keil µVision UVSOCK (attach mode on port 4823 or auto simulator mode).',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['connect', 'disconnect', 'reconnect'],
+            default: 'connect',
+            description: 'Connection action.',
+          },
+          mode: {
+            type: 'string',
+            enum: ['attach', 'auto'],
+            default: 'attach',
+            description: 'Attach to running Keil or auto-launch simulator.',
+          },
+          port: { type: 'integer', default: 4823, min: 1, max: 65535, description: 'UVSOCK TCP port.' },
+          keilPath: { type: 'string', default: '', description: 'Optional UV4.exe path; empty = auto-resolve.' },
+          projectFile: { type: 'string', default: '', description: 'Optional .uvproj path (used for auto simulator mode).' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const client = getClient()
+        let res
+        if (args.action === 'disconnect') {
+          res = await client.disconnect()
+        } else if (args.action === 'reconnect') {
+          res = await client.reconnect({
+            mode: args.mode,
+            port: args.port,
+            keilPath: args.keilPath,
+            projectFile: args.projectFile,
+          })
+        } else {
+          res = await client.connect({
+            mode: args.mode,
+            port: args.port,
+            keilPath: args.keilPath,
+            projectFile: args.projectFile,
+          })
+        }
+        return res && typeof res === 'object' && !Array.isArray(res)
+          ? { ok: true, ...res, action: args.action }
+          : { ok: true, action: args.action, result: res }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'keil_debug_session',
+      description: 'Enter or exit Keil µVision debug / simulator mode.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['enter', 'exit'], description: 'Enter or exit debug mode.' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const client = getClient()
+        const res = args.action === 'exit' ? await client.exitDebug() : await client.enterDebug()
+        return res && typeof res === 'object' && !Array.isArray(res)
+          ? { ok: true, ...res, action: args.action }
+          : { ok: true, action: args.action, result: res }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'keil_debug_control',
+      description: 'Control target execution: run, stop, reset, stepInstruction, or stepOver.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['run', 'stop', 'reset', 'stepInstruction', 'stepOver'],
+            description: 'Execution control command.',
+          },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const client = getClient()
+        let res
+        if (args.action === 'run') res = await client.run()
+        else if (args.action === 'stop') res = await client.stop()
+        else if (args.action === 'reset') res = await client.reset()
+        else if (args.action === 'stepInstruction') res = await client.stepInstruction()
+        else if (args.action === 'stepOver') res = await client.stepOver()
+        return res && typeof res === 'object' && !Array.isArray(res)
+          ? { ok: true, ...res, action: args.action }
+          : { ok: true, action: args.action, result: res }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'keil_debug_breakpoint',
+      description: 'Set, clear, or list Keil µVision debug breakpoints.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['set', 'clear', 'list'], description: 'Breakpoint action.' },
+          expression: { type: 'string', default: '', description: 'Breakpoint location expression (for "set").' },
+          tickMark: { type: 'integer', default: -1, description: 'Breakpoint tickMark ID (for "clear").' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const client = getClient()
+        if (args.action === 'list') {
+          const breakpoints = await Promise.resolve(client.listBreakpoints())
+          return { ok: true, action: 'list', breakpoints }
+        }
+        if (args.action === 'clear') {
+          if (args.tickMark < 0) throw new Error('tickMark is required when action is "clear"')
+          const res = await client.clearBreakpoint({ tickMark: args.tickMark })
+          return res && typeof res === 'object' && !Array.isArray(res)
+            ? { ok: true, ...res, action: 'clear' }
+            : { ok: true, action: 'clear', result: res }
+        }
+        const res = await client.setBreakpoint({ expression: args.expression })
+        return res && typeof res === 'object' && !Array.isArray(res)
+          ? { ok: true, ...res, action: 'set' }
+          : { ok: true, action: 'set', result: res }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'keil_debug_write',
+      description: 'Write a value to a CPU register, memory address, or C variable during debug.',
+      parameters: {
+        type: 'object',
+        properties: {
+          kind: { type: 'string', enum: ['register', 'memory', 'variable'], description: 'Write target type.' },
+          register: { type: 'string', default: '', description: 'Register name (when kind is "register").' },
+          value: { type: 'string', default: '', description: 'Decimal or hex value string (for register or variable).' },
+          address: { type: 'string', default: '', description: 'Memory address (required for memory, optional override for variable).' },
+          bytes: {
+            type: 'array',
+            items: { type: 'integer', min: 0, max: 255 },
+            description: 'Byte array 0..255 (1..256 bytes) for memory or variable write.',
+          },
+          variable: { type: 'string', default: '', description: 'C variable name (when kind is "variable").' },
+          size: { type: 'integer', default: 0, min: 0, max: 4, description: 'Optional byte width (1, 2, or 4) for variable numeric write; 0 = auto-detect.' },
+        },
+        required: ['kind'],
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const client = getClient()
+        let res
+        if (args.kind === 'register') {
+          res = await client.writeRegister({ register: args.register, value: args.value })
+        } else if (args.kind === 'memory') {
+          res = await client.writeMemory({ address: args.address, bytes: args.bytes })
+        } else if (args.kind === 'variable') {
+          res = await client.writeVariable({
+            variable: args.variable,
+            bytes: args.bytes,
+            value: args.value,
+            size: args.size > 0 ? args.size : undefined,
+            address: args.address,
+          })
+        }
+        return res && typeof res === 'object' && !Array.isArray(res)
+          ? { ok: true, ...res, kind: args.kind }
+          : { ok: true, kind: args.kind, result: res }
+      },
+    })
+  },
+}
+
+const serialPlugin = {
+  name: 'keil-serial',
+  description: 'Serial monitor (open/read/send/close/status) so the AI loop can observe UART output after flashing and feed it back into the next fix.',
+  inject: ['tools'],
+  Config: {},
+  apply(ctx) {
+    const unavailable = () => ({ ok: false, code: 'SERIAL_UNAVAILABLE', error: '串口服务未初始化' })
+    const guard = (fn) => async (args) => {
+      const serial = ctx.serial
+      if (!serial || typeof serial[fn] !== 'function') return unavailable()
+      try {
+        return await serial[fn](args ?? {})
+      } catch (error) {
+        return { ok: false, error: error?.message || String(error) }
+      }
+    }
+
+    ctx.tools.register({
+      name: 'keil_serial_status',
+      description: 'Inspect serial ports and the current serial monitor connection state (read-only).',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      execute: guard('status'),
+    })
+
+    ctx.tools.register({
+      name: 'keil_serial_open',
+      description: 'Open the serial monitor on a COM port (blocks while a flash task is running).',
+      parameters: {
+        type: 'object',
+        properties: {
+          port: { type: 'string', description: 'Serial port name (COM1..COM255).' },
+          baudRate: { type: 'number', default: 115200, description: 'Baud rate (300..921600).' },
+        },
+        required: ['port'],
+        additionalProperties: false,
+      },
+      execute: guard('open'),
+    })
+
+    ctx.tools.register({
+      name: 'keil_serial_read',
+      description: 'Read recent serial monitor output from the board. Use sinceTs (from the previous result lastTs) to fetch only new lines; waitMs waits for fresh output (e.g. boot log after reset).',
+      parameters: {
+        type: 'object',
+        properties: {
+          limit: { type: 'integer', default: 100, min: 1, max: 500, description: 'Maximum number of most-recent lines to return.' },
+          sinceTs: { type: 'number', default: 0, description: 'Only return lines with ts > sinceTs (epoch ms).' },
+          waitMs: { type: 'integer', default: 0, min: 0, max: 5000, description: 'Wait up to this many ms for new lines before returning.' },
+        },
+        additionalProperties: false,
+      },
+      execute: guard('read'),
+    })
+
+    ctx.tools.register({
+      name: 'keil_serial_send',
+      description: 'Send text to the board through the serial monitor.',
+      parameters: {
+        type: 'object',
+        properties: {
+          text: { type: 'string', description: 'Text to send.' },
+          appendNewline: { type: 'boolean', default: true, description: 'Append a newline (default true).' },
+        },
+        required: ['text'],
+        additionalProperties: false,
+      },
+      execute: guard('send'),
+    })
+
+    ctx.tools.register({
+      name: 'keil_serial_close',
+      description: 'Close the serial monitor and release the COM port.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      execute: guard('close'),
+    })
+  },
+}
+
+const proteusPlugin = {
+  name: 'keil-proteus',
+  description: 'Proteus virtual simulation (proteus-bridge): offline .pdsprj inspection and isolated-instance simulation with firmware binding, Simulation Log and SDF netlist feedback.',
+  inject: ['tools'],
+  Config: {},
+  apply(ctx) {
+    const unavailable = () => ({ ok: false, code: 'PROTEUS_UNAVAILABLE', error: 'Proteus 服务未初始化' })
+    const guard = (fn) => async (args) => {
+      const proteus = ctx.proteus
+      if (!proteus || typeof proteus[fn] !== 'function') return unavailable()
+      try {
+        return await proteus[fn](args ?? {})
+      } catch (error) {
+        return { ok: false, error: error?.message || String(error) }
+      }
+    }
+
+    ctx.tools.register({
+      name: 'keil_proteus_status',
+      description: 'Check whether the proteus-bridge repo is linked, local PDS.EXE / Python availability (read-only).',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      execute: guard('status'),
+    })
+
+    ctx.tools.register({
+      name: 'keil_proteus_inspect',
+      description: 'Read a real Proteus .pdsprj (ZIP) offline: metadata, firmware projects, MCUs, clock and firmware path. Does not launch Proteus or modify files (read-only).',
+      parameters: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Path to the .pdsprj Proteus project.' },
+        },
+        required: ['project'],
+        additionalProperties: false,
+      },
+      execute: guard('inspect'),
+    })
+
+    ctx.tools.register({
+      name: 'keil_proteus_run',
+      description: 'Simulate on an isolated hidden Proteus instance (project copy, never touches the user desktop or original project): optionally bind firmware (.hex; defaults to the current Keil project hex), run N wall-clock seconds, return Simulation Log lines and optional SDF netlist/screenshot. Requires user approval.',
+      parameters: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Path to the .pdsprj Proteus project.' },
+          firmware: { type: 'string', default: '', description: 'Firmware path (.hex); empty = current Keil project hex.' },
+          mcu: { type: 'string', default: 'U1', description: 'MCU reference designator for firmware binding.' },
+          seconds: { type: 'number', default: 3, min: 0, max: 300, description: 'Wall-clock seconds to run the simulation (0 = just open + optional netlist).' },
+          log: { type: 'boolean', default: true, description: 'Read the native Simulation Log (requires seconds > 0).' },
+          netlist: { type: 'string', default: '', description: 'Optional path to export the native SDF netlist (.sdf).' },
+          screenshot: { type: 'string', default: '', description: 'Optional path for a main-window PNG screenshot.' },
+          workdir: { type: 'string', default: '', description: 'Optional private work directory for the project copy.' },
+          exe: { type: 'string', default: '', description: 'Optional explicit PDS.EXE path.' },
+        },
+        required: ['project'],
+        additionalProperties: false,
+      },
+      execute: guard('run'),
     })
   },
 }
@@ -334,6 +1074,10 @@ export const BUILTIN_PLUGINS = [
   timerPlugin,
   sfrPlugin,
   pipelinePlugin,
+  workspacePlugin,
+  debugPlugin,
+  serialPlugin,
+  proteusPlugin,
 ]
 
 export default BUILTIN_PLUGINS

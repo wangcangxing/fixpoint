@@ -2,6 +2,8 @@
  * Device library HTTP routes extracted from `server.mjs`.
  * Keeps `server.mjs` leaner while preserving identical query, filtering, and header-read contracts.
  */
+import { stat } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import {
   deviceProjectFields,
   headerSfrNames,
@@ -12,9 +14,22 @@ import { lintC51Source } from '../../keil-sfr-lint.mjs';
 import { CORE_8051_HEADER, lookupSfr, parseSfrHeader } from '../../keil-sfr-lookup.mjs';
 import { calcTimer0Reload, calcUart1Reload } from '../../keil-timer-calc.mjs';
 
-export async function handleDeviceRoute({ req, res, url, run, readBody, sendJson }) {
+async function resolveDeviceProjectDir({ url, settings, readProjectInfo }) {
+  const project = String(url?.searchParams?.get('project') ?? '').trim() || String(settings?.project ?? '').trim();
+  if (!project) return '';
+  if (typeof readProjectInfo === 'function') {
+    const info = await readProjectInfo(project).catch(() => undefined);
+    if (info?.projectDir) return info.projectDir;
+  }
+  const infoStat = await stat(project).catch(() => undefined);
+  if (infoStat?.isDirectory()) return project;
+  return dirname(project);
+}
+
+export async function handleDeviceRoute({ req, res, url, run, settings, readProjectInfo, readBody, sendJson }) {
   if (url.pathname === '/api/devices') {
-    const library = await loadDeviceLibrary(run);
+    const projectDir = await resolveDeviceProjectDir({ url, settings, readProjectInfo });
+    const library = await loadDeviceLibrary(run, { projectDir });
     if (!library.ok) {
       sendJson(res, 503, { error: library.error });
       return true;
@@ -30,11 +45,13 @@ export async function handleDeviceRoute({ req, res, url, run, readBody, sendJson
     const devices = list.map((device) => ({
       name: device.name,
       vendor: device.vendor,
+      family: device.family ?? '',
       includeFile: device.includeFile,
       hasMemory: device.hasMemory,
       hasRom: device.hasRom,
       iromSize: device.iromSize,
       iramSize: device.iramSize,
+      source: device.source ?? '',
     }));
     sendJson(res, 200, {
       ok: true,
@@ -53,7 +70,8 @@ export async function handleDeviceRoute({ req, res, url, run, readBody, sendJson
       sendJson(res, 400, { error: 'name is required' });
       return true;
     }
-    const library = await loadDeviceLibrary(run);
+    const projectDir = await resolveDeviceProjectDir({ url, settings, readProjectInfo });
+    const library = await loadDeviceLibrary(run, { projectDir });
     if (!library.ok) {
       sendJson(res, 503, { error: library.error });
       return true;
@@ -91,7 +109,8 @@ export async function handleDeviceRoute({ req, res, url, run, readBody, sendJson
     let source = 'core-8051';
 
     if (deviceName) {
-      const library = await loadDeviceLibrary(run);
+      const projectDir = await resolveDeviceProjectDir({ url, settings, readProjectInfo });
+      const library = await loadDeviceLibrary(run, { projectDir });
       const device = library.ok ? library.byName.get(deviceName) : null;
       if (device) {
         const read = await readDeviceHeader(run, device);

@@ -89,6 +89,37 @@ export function buildUniversalFlashArgs({
 }
 
 /**
+ * Build CLI arguments for `universal-flasher read` (flash read-back / backup).
+ * Mirrors `buildUniversalFlashArgs`; `--json` is always passed so the caller can parse the result.
+ */
+export function buildUniversalReadArgs({
+  cliPath,
+  mode,
+  outFile,
+  length,
+  port,
+  baud,
+  target,
+  address,
+  transport,
+  programmer,
+  probeId,
+  dryRun = false,
+}) {
+  const args = [cliPath, 'read', '--mode', mode, '--out', outFile, '--json'];
+  if (length) args.push('--length', String(length));
+  if (port) args.push('--port', port);
+  if (baud) args.push('--baud', String(baud));
+  if (target) args.push('--target', target);
+  if (address) args.push('--address', address);
+  if (transport) args.push('--transport', transport);
+  if (programmer) args.push('--programmer', programmer);
+  if (probeId) args.push('--probe', probeId);
+  if (dryRun) args.push('--dry-run');
+  return args;
+}
+
+/**
  * Probe whether `universal-flasher` is linked and return supported modes & packaged exe availability.
  */
 export async function discoverUniversalFlasher(run, overrideDir = '', signal) {
@@ -135,6 +166,26 @@ export async function discoverUniversalFlasher(run, overrideDir = '', signal) {
     modes,
     doctor,
   };
+}
+
+/**
+ * List flasher modes + capabilities via `universal-flasher list-modes --json`
+ * (cheaper than `discoverUniversalFlasher`, which also runs `doctor`).
+ */
+export async function listUniversalModes(run, overrideDir = '', signal) {
+  const resolved = resolveUniversalFlasherRoot(overrideDir);
+  if (!resolved) return [];
+  const res = await run([process.execPath, resolved.cliPath, 'list-modes', '--json'], {
+    graceMs: 6000,
+    signal,
+  }).catch(() => undefined);
+  if (!res || res.exitCode !== 0) return [];
+  try {
+    const parsed = JSON.parse(res.stdout);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -300,6 +351,137 @@ export function startUniversalFlash({
           error: stderrBuf.trim() || `universal-flasher CLI exited with code ${exitCode}`,
         });
       }
+    });
+  });
+
+  return {
+    cancel() {
+      cancelled = true;
+      killTree();
+    },
+    done,
+  };
+}
+
+/**
+ * Run a `universal-flasher read` (flash read-back/backup to `outFile`) through the CLI.
+ * Always uses `--json`; returns `{ cancel(), done }` where `done` resolves to
+ * `{ ok, dryRun, result | preview, exitCode?, error? }`.
+ */
+export function startUniversalRead({
+  overrideDir = '',
+  mode,
+  outFile,
+  length,
+  port,
+  baud,
+  target,
+  address,
+  transport,
+  programmer,
+  probeId,
+  dryRun = false,
+  send = () => {},
+}) {
+  const resolved = resolveUniversalFlasherRoot(overrideDir);
+  if (!resolved) {
+    return {
+      cancel() {},
+      done: Promise.resolve({ ok: false, error: '未找到 universal-flasher 工程目录' }),
+    };
+  }
+
+  const args = buildUniversalReadArgs({
+    cliPath: resolved.cliPath,
+    mode,
+    outFile,
+    length,
+    port,
+    baud,
+    target,
+    address,
+    transport,
+    programmer,
+    probeId,
+    dryRun,
+  });
+
+  let cancelled = false;
+  const child = spawn(process.execPath, args, {
+    cwd: resolved.root,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const killTree = () => {
+    if (!child.pid) return;
+    if (process.platform === 'win32') {
+      try {
+        execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+        return;
+      } catch {
+        // fallback to child.kill()
+      }
+    }
+    try {
+      child.kill();
+    } catch {
+      // ignore
+    }
+  };
+
+  let stdoutBuf = '';
+  let stderrBuf = '';
+  child.stdout.on('data', (chunk) => {
+    stdoutBuf += chunk.toString('utf8');
+  });
+  child.stderr.on('data', (chunk) => {
+    const text = chunk.toString('utf8');
+    stderrBuf += text;
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed) send({ kind: 'log', text: trimmed });
+    }
+  });
+
+  const done = new Promise((resolve) => {
+    child.on('error', (err) => {
+      resolve({ ok: false, error: err.message });
+    });
+    child.on('close', (exitCode) => {
+      if (cancelled) {
+        resolve({ ok: false, cancelled: true });
+        return;
+      }
+      let parsed = null;
+      try {
+        parsed = JSON.parse(stdoutBuf);
+      } catch {
+        parsed = null;
+      }
+      if (exitCode === 0) {
+        if (dryRun) {
+          resolve({ ok: true, dryRun: true, preview: parsed });
+        } else {
+          const ok = parsed ? parsed.ok !== false : true;
+          resolve({
+            ok,
+            dryRun: false,
+            result: parsed,
+            error: ok ? '' : (parsed?.error || 'read failed'),
+          });
+        }
+        return;
+      }
+      const parsedError = parsed && typeof parsed.error === 'string' ? parsed.error : '';
+      resolve({
+        ok: false,
+        exitCode,
+        error: parsedError || stderrBuf.trim() || `universal-flasher CLI exited with code ${exitCode}`,
+      });
     });
   });
 

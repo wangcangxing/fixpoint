@@ -29,7 +29,9 @@ const QUOTED_RE = /["“”「『]([^"“”」』\n]{1,16})["“”」』]/g
 export const KEYWORD_WEIGHTS = {
   name: 6, // the whole skill name, e.g. `8051-timer`
   quoted: 5, // "定时" — the author's own trigger word
+  keyword: 5, // explicit frontmatter `keywords`
   namePart: 4, // `timer`
+  tag: 4, // explicit frontmatter `tags`
   token: 3, // TMOD / C202 / reg51.h
   run: 2, // a whole short Chinese phrase ("初值计算")
   bigram: 1, // "定时" inside "的定时器与中断"
@@ -62,6 +64,15 @@ export function skillKeywords(skill) {
     add(name, KEYWORD_WEIGHTS.name)
     for (const part of name.split(/[-_./]/)) add(part, KEYWORD_WEIGHTS.namePart)
   }
+
+  const listFrom = (value) =>
+    Array.isArray(value)
+      ? value
+      : typeof value === 'string'
+        ? value.split(/[,，、]/)
+        : []
+  for (const kw of listFrom(skill?.keywords)) add(kw, KEYWORD_WEIGHTS.keyword)
+  for (const tag of listFrom(skill?.tags)) add(tag, KEYWORD_WEIGHTS.tag)
 
   const prose = [skill?.description, skill?.whenToUse].filter(Boolean).join('\n')
   for (const match of prose.matchAll(QUOTED_RE)) add(match[1], KEYWORD_WEIGHTS.quoted)

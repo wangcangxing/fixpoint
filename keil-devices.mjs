@@ -27,11 +27,15 @@
  *
  * @module keil-devices
  */
-import { readFile, stat, unlink } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { isAbsolute, join, resolve, sep } from 'node:path'
+import { existsSync } from 'node:fs'
+import { readFile, readdir, stat, unlink } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { delimiter, dirname, join, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { resolveUv4 } from './keil-core.mjs'
 import { parseC51Text, resolveC51IncludeDir } from './keil-symbols.mjs'
+
+export const BUILTIN_DEVICES_DIR = resolve(dirname(fileURLToPath(import.meta.url)), 'devices')
 
 /** Strip the `:id` suffix the exporter appends to vendor names (`Atmel:3`). */
 const vendorName = (raw) => String(raw ?? '').replace(/:\d+$/, '').trim()
@@ -189,57 +193,358 @@ export async function exportDevices(run, db) {
 }
 
 let cache = null
+let cdbCache = null
+
+function normalizeDirList(value) {
+  if (Array.isArray(value)) return value.map((item) => String(item ?? '').trim()).filter(Boolean)
+  if (typeof value === 'string') {
+    return value
+      .split(delimiter)
+      .map((item) => item.trim())
+      .filter(Boolean)
+  }
+  return []
+}
+
+function normalizeHexSize(value) {
+  if (value === undefined || value === null || value === '') return ''
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value >= 0 ? `0x${Math.floor(value).toString(16)}` : ''
+  }
+  const raw = String(value).trim()
+  if (!raw) return ''
+  const parsed = /^0x/i.test(raw) ? Number.parseInt(raw, 16) : Number(raw)
+  return Number.isFinite(parsed) && parsed >= 0 ? `0x${Math.floor(parsed).toString(16)}` : raw
+}
+
+function synthesizeCpuString({ iramSize, xramSize, iromSize, clock = 24000000 }) {
+  const parts = []
+  const addRange = (label, sizeStr) => {
+    const norm = normalizeHexSize(sizeStr)
+    if (!norm) return
+    const bytes = Number(norm)
+    if (!Number.isFinite(bytes) || bytes <= 0) return
+    parts.push(`${label}(0-0x${(bytes - 1).toString(16).toUpperCase()})`)
+  }
+  addRange('IRAM', iramSize)
+  addRange('XRAM', xramSize)
+  addRange('IROM', iromSize)
+  if (parts.length && Number.isFinite(Number(clock)) && Number(clock) > 0) {
+    parts.push(`CLOCK(${Math.floor(Number(clock))})`)
+  }
+  return parts.join(' ')
+}
 
 /**
- * Load (and cache) the whole C51 device library, with each device's project
- * fields resolved. The cache is keyed on the database's mtime + size.
+ * Synthesize valid C51 `sfr` / `sbit` header declarations from a device's `sfrs` array.
+ * Output is directly compatible with `keil-sfr-lookup.mjs` and `keil-symbols.mjs`.
+ * @param {Array<object>} sfrs
+ * @returns {string}
+ */
+export function synthesizeHeaderText(sfrs) {
+  if (!Array.isArray(sfrs) || sfrs.length === 0) return ''
+  const lines = []
+  for (const item of sfrs) {
+    if (!item || typeof item !== 'object') continue
+    const name = String(item.name ?? '').trim()
+    if (!name) continue
+    const kind = String(item.kind ?? 'sfr').trim().toLowerCase()
+    if (kind === 'sbit') {
+      const base = String(item.base ?? '').trim()
+      const bit = Number(item.bit)
+      if (base && Number.isInteger(bit) && bit >= 0 && bit <= 7) {
+        lines.push(`sbit ${name} = ${base}^${bit};`)
+      } else if (item.address) {
+        lines.push(`sbit ${name} = ${String(item.address).trim()}^0;`)
+      }
+      continue
+    }
+    const addr = String(item.address ?? '').trim()
+    if (addr) lines.push(`sfr ${name} = ${addr};`)
+  }
+  return lines.length ? `${lines.join('\n')}\n` : ''
+}
+
+function getDeviceSynthesizedHeader(device) {
+  if (!device || typeof device !== 'object') return ''
+  if (typeof device.headerText === 'string' && device.headerText.trim()) return device.headerText
+  if (Array.isArray(device.sfrs) && device.sfrs.length > 0) return synthesizeHeaderText(device.sfrs)
+  return ''
+}
+
+function normalizeJsonDevice(raw, { source, jsonPath, defaults = {} }) {
+  if (!raw || typeof raw !== 'object') return null
+  const name = String(raw.name ?? '').trim()
+  if (!name) return null
+  const rawCpu = String(raw.cpu ?? '').trim()
+  const iramSize = normalizeHexSize(raw.iramSize) || parseMemory(rawCpu, 'IRAM') || ''
+  const iromSize = normalizeHexSize(raw.iromSize) || parseMemory(rawCpu, 'IROM') || ''
+  const xramSize = normalizeHexSize(raw.xramSize) || parseMemory(rawCpu, 'XRAM') || '0x0'
+  const cpu = rawCpu || synthesizeCpuString({ iramSize, xramSize, iromSize, clock: raw.clock })
+  const includeFile = String(raw.includeFile ?? raw.registerFile ?? defaults.includeFile ?? '').trim()
+  const registerFileName = String(raw.registerFile ?? includeFile).trim()
+  const sfrs = Array.isArray(raw.sfrs)
+    ? raw.sfrs
+        .filter((s) => s && typeof s === 'object' && String(s.name ?? '').trim())
+        .map((s) => ({
+          kind: String(s.kind ?? 'sfr').trim().toLowerCase() === 'sbit' ? 'sbit' : 'sfr',
+          name: String(s.name).trim(),
+          address: String(s.address ?? '').trim(),
+          ...(s.base !== undefined ? { base: String(s.base).trim() } : {}),
+          ...(s.bit !== undefined ? { bit: Number(s.bit) } : {}),
+        }))
+    : []
+  const headerText =
+    typeof raw.headerText === 'string' && raw.headerText.trim()
+      ? raw.headerText
+      : synthesizeHeaderText(sfrs)
+  const hasMemory = raw.hasMemory !== undefined ? Boolean(raw.hasMemory) : Boolean(iramSize)
+  const hasRom =
+    raw.hasRom !== undefined
+      ? Boolean(raw.hasRom)
+      : Boolean(iromSize && iromSize !== '0x0')
+
+  return {
+    name,
+    vendor: String(raw.vendor ?? defaults.vendor ?? '').trim() || 'Generic',
+    vendorId: String(raw.vendorId ?? '').trim(),
+    core: String(raw.core ?? defaults.core ?? '').trim() || '8051',
+    family: String(raw.family ?? defaults.family ?? '').trim() || 'C51',
+    startup: String(raw.startup ?? '').trim(),
+    system: String(raw.system ?? '').trim(),
+    includeFile,
+    includePath: String(raw.includePath ?? defaults.includePath ?? '').trim(),
+    description: String(raw.description ?? '').trim(),
+    cpu,
+    registerFile: registerFileName,
+    iromSize,
+    iramSize,
+    xramSize,
+    hasMemory,
+    hasRom,
+    sfrs,
+    headerText,
+    source,
+    jsonPath,
+  }
+}
+
+/**
+ * Walk up from `start` to the nearest ancestor holding `.git` (matching
+ * `findProjectRoot` semantics in `keil-skills.mjs` without adding an import).
+ */
+function findGitProjectRoot(start, maxWalk = 8) {
+  let current = resolve(String(start))
+  for (let depth = 0; depth <= maxWalk; depth += 1) {
+    if (existsSync(join(current, '.git'))) return current
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return resolve(String(start))
+}
+
+/**
+ * Resolve all JSON device directories in precedence order (lowest to highest):
+ *   1. Built-in `devices/`
+ *   2. User `~/.keil-ai/devices/`
+ *   3. `process.env.KEIL_DEVICES_DIR`
+ *   4. Project `<gitRoot>/.keil-ide/devices/` (if inside a `.git` repo) & `<projectDir>/.keil-ide/devices/`
+ *   5. `options.customDirs`
+ */
+export function resolveJsonDeviceDirs(options = {}) {
+  const userHome = String(options.userHome ?? '').trim() || homedir()
+  const builtinDir = String(options.builtinDir ?? '').trim() || BUILTIN_DEVICES_DIR
+  const candidates = [
+    { dir: builtinDir, source: 'builtin-json' },
+    { dir: join(userHome, '.keil-ai', 'devices'), source: 'user-json' },
+  ]
+  for (const envDir of normalizeDirList(process.env.KEIL_DEVICES_DIR ?? '')) {
+    candidates.push({ dir: envDir, source: 'env-json' })
+  }
+  if (options.projectDir) {
+    const absProjectDir = resolve(String(options.projectDir))
+    const gitRoot = findGitProjectRoot(absProjectDir)
+    if (gitRoot && gitRoot !== absProjectDir) {
+      candidates.push({ dir: join(gitRoot, '.keil-ide', 'devices'), source: 'project-json' })
+    }
+    candidates.push({ dir: join(absProjectDir, '.keil-ide', 'devices'), source: 'project-json' })
+  }
+  for (const customDir of normalizeDirList(options.customDirs)) {
+    candidates.push({ dir: customDir, source: 'custom-json' })
+  }
+
+  // Deduplicate by resolved path, keeping the highest-precedence entry.
+  const byResolved = new Map()
+  for (const entry of candidates) {
+    const abs = resolve(entry.dir)
+    const key = process.platform === 'win32' ? abs.toLowerCase() : abs
+    if (byResolved.has(key)) byResolved.delete(key)
+    byResolved.set(key, { dir: abs, source: entry.source })
+  }
+  return [...byResolved.values()]
+}
+
+/**
+ * Discover all `.json` device files across configured directories with stat metadata.
+ */
+export async function discoverJsonDeviceFiles(options = {}) {
+  const dirs = resolveJsonDeviceDirs(options)
+  const files = []
+  for (const { dir, source } of dirs) {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+    const jsonNames = entries
+      .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.json'))
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b))
+    for (const name of jsonNames) {
+      const filePath = join(dir, name)
+      const info = await stat(filePath).catch(() => undefined)
+      if (!info?.isFile()) continue
+      files.push({
+        path: filePath,
+        source,
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+      })
+    }
+  }
+  return files
+}
+
+async function readJsonDeviceFile(fileMeta) {
+  const raw = await readFile(fileMeta.path, 'utf8')
+  const parsed = JSON.parse(raw)
+  let list = []
+  let defaults = {}
+  if (Array.isArray(parsed)) {
+    list = parsed
+  } else if (parsed && typeof parsed === 'object') {
+    if (Array.isArray(parsed.devices)) {
+      list = parsed.devices
+      defaults = {
+        vendor: parsed.vendor,
+        family: parsed.family,
+        core: parsed.core,
+        includeFile: parsed.includeFile,
+        includePath: parsed.includePath,
+      }
+    } else if (parsed.name) {
+      list = [parsed]
+    }
+  }
+  return list
+    .map((entry) => normalizeJsonDevice(entry, { source: fileMeta.source, jsonPath: fileMeta.path, defaults }))
+    .filter(Boolean)
+}
+
+/**
+ * Load (and cache) the C51 device library, merging Keil `UV4.cdb` (when present)
+ * with built-in and extensible JSON device definitions (`devices/*.json`,
+ * `~/.keil-ai/devices/*.json`, `<projectDir>/.keil-ide/devices/*.json`,
+ * `KEIL_DEVICES_DIR`, and `options.customDirs`).
+ *
+ * When `UV4.cdb` is absent, returns `{ ok: true, dbPath: 'builtin-json', ... }`
+ * from the JSON device packs instead of failing.
  *
  * @param {Function} run
- * @param {{force?: boolean}} [options]
- * @returns {Promise<object>} `{ ok, devices, vendors, byName, dbPath, exportedAt, error? }`
+ * @param {{force?: boolean, projectDir?: string, customDirs?: string|string[], userHome?: string, builtinDir?: string, skipCdb?: boolean, resolveDatabase?: Function}} [options]
+ * @returns {Promise<object>} `{ ok, devices, vendors, byName, dbPath, exportedAt, jsonFiles, warnings?, error? }`
  */
 export async function loadDeviceLibrary(run, options = {}) {
-  const db = await resolveDeviceDatabase(run)
-  if (!db.ok) return { ok: false, error: db.error, devices: [], vendors: [], byName: new Map() }
-  const info = await stat(db.cdb)
-  const key = `${db.cdb}|${info.mtimeMs}|${info.size}`
+  const resolveDb = typeof options.resolveDatabase === 'function' ? options.resolveDatabase : resolveDeviceDatabase
+  let db = { ok: false }
+  let cdbInfo
+  if (!options.skipCdb) {
+    db = await resolveDb(run).catch(() => ({ ok: false }))
+    if (db.ok && db.cdb) {
+      cdbInfo = await stat(db.cdb).catch(() => undefined)
+      if (!cdbInfo?.isFile()) db = { ok: false }
+    }
+  }
+
+  const cdbStamp = db.ok && cdbInfo ? `${db.cdb}|${cdbInfo.mtimeMs}|${cdbInfo.size}` : 'no-cdb'
+  const jsonFiles = await discoverJsonDeviceFiles(options)
+  const absProjectDir = options.projectDir ? resolve(String(options.projectDir)) : ''
+  const gitRoot = absProjectDir ? findGitProjectRoot(absProjectDir) : ''
+  const key = JSON.stringify({
+    cdbStamp,
+    projectDir: absProjectDir,
+    gitRoot,
+    envDir: String(process.env.KEIL_DEVICES_DIR ?? ''),
+    userHome: String(options.userHome ?? ''),
+    builtinDir: String(options.builtinDir ?? BUILTIN_DEVICES_DIR),
+    customDirs: normalizeDirList(options.customDirs).map((d) => resolve(d)),
+    json: jsonFiles.map((f) => [f.path, f.mtimeMs, f.size]),
+  })
+
   if (!options.force && cache && cache.key === key) return cache.value
 
-  let devices
-  let cdbFields
-  try {
-    devices = await exportDevices(run, db)
-    cdbFields = scanCdbFields(await readFile(db.cdb))
-  } catch (error) {
-    return {
-      ok: false,
-      error: `器件库读取失败: ${error instanceof Error ? error.message : String(error)}`,
-      devices: [],
-      vendors: [],
-      byName: new Map(),
+  const warnings = []
+  let cdbEntries = []
+  let cdbLoaded = false
+  if (db.ok && cdbInfo) {
+    if (!options.force && cdbCache && cdbCache.key === cdbStamp) {
+      cdbEntries = cdbCache.entries
+      cdbLoaded = true
+    } else {
+      try {
+        const devices = await exportDevices(run, db)
+        const cdbFields = scanCdbFields(await readFile(db.cdb))
+        cdbEntries = devices.map((device) => {
+          const fields = cdbFields.get(device.name) ?? {}
+          const cpu = fields.cpu ?? ''
+          const header = device.includeFile || registerFile(fields.regfile)
+          return {
+            ...device,
+            cpu,
+            registerFile: registerFile(fields.regfile) || header,
+            iromSize: parseMemory(cpu, 'IROM') ?? '',
+            iramSize: parseMemory(cpu, 'IRAM') ?? '',
+            xramSize: parseMemory(cpu, 'XRAM') ?? '0x0',
+            // The linker's fatal check is RAMSIZE (`L228`), so RAM is what a project
+            // needs; 268 real C51 parts (external-ROM designs) legitimately have no
+            // IROM, and `IRO 0x0` builds (measured).
+            hasMemory: Boolean(parseMemory(cpu, 'IRAM')),
+            hasRom: Boolean(parseMemory(cpu, 'IROM')),
+            source: 'uv4-cdb',
+          }
+        })
+        cdbCache = { key: cdbStamp, entries: cdbEntries }
+        cdbLoaded = true
+      } catch (error) {
+        warnings.push(`UV4.cdb 器件库读取失败，已回退到 JSON 器件库: ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
   }
 
   const byName = new Map()
-  for (const device of devices) {
-    const fields = cdbFields.get(device.name) ?? {}
-    const cpu = fields.cpu ?? ''
-    const header = device.includeFile || registerFile(fields.regfile)
-    const entry = {
-      ...device,
-      cpu,
-      registerFile: registerFile(fields.regfile) || header,
-      iromSize: parseMemory(cpu, 'IROM') ?? '',
-      iramSize: parseMemory(cpu, 'IRAM') ?? '',
-      xramSize: parseMemory(cpu, 'XRAM') ?? '0x0',
-      // The linker's fatal check is RAMSIZE (`L228`), so RAM is what a project
-      // needs; 268 real C51 parts (external-ROM designs) legitimately have no
-      // IROM, and `IRO 0x0` builds (measured).
-      hasMemory: Boolean(parseMemory(cpu, 'IRAM')),
-      hasRom: Boolean(parseMemory(cpu, 'IROM')),
-    }
+  for (const entry of cdbEntries) {
     // Names are unique across the C51 set (measured), but keep the first anyway.
     if (!byName.has(entry.name)) byName.set(entry.name, entry)
+  }
+
+  let jsonLoadedCount = 0
+  for (const fileMeta of jsonFiles) {
+    try {
+      const entries = await readJsonDeviceFile(fileMeta)
+      for (const entry of entries) {
+        byName.set(entry.name, entry)
+        jsonLoadedCount += 1
+      }
+    } catch (error) {
+      warnings.push(`${fileMeta.path}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  if (!cdbLoaded && byName.size === 0 && warnings.length > 0) {
+    return {
+      ok: false,
+      error: `器件库读取失败: ${warnings[0]}`,
+      devices: [],
+      vendors: [],
+      byName: new Map(),
+    }
   }
 
   const counts = new Map()
@@ -250,12 +555,15 @@ export async function loadDeviceLibrary(run, options = {}) {
 
   const value = {
     ok: true,
-    dbPath: db.cdb,
-    uv4Dir: db.uv4Dir,
+    dbPath: cdbLoaded ? db.cdb : 'builtin-json',
+    uv4Dir: cdbLoaded ? db.uv4Dir : '',
     exportedAt: new Date().toISOString(),
     devices: [...byName.values()],
     vendors,
     byName,
+    jsonFiles: jsonFiles.map((f) => f.path),
+    jsonDeviceCount: jsonLoadedCount,
+    ...(warnings.length ? { warnings } : {}),
   }
   cache = { key, value }
   return value
@@ -285,14 +593,44 @@ export function deviceProjectFields(device) {
 }
 
 /**
- * Read one device's header (SFR definitions) from the user's C51 install.
- * Read-only and confined to `<C51>\INC`.
- * @returns {Promise<{ok: boolean, path?: string, text?: string, error?: string}>}
+ * Read one device's header (SFR definitions) from the user's C51 install,
+ * or return the synthesized headerText from JSON device definitions when C51
+ * `INC` is unavailable or `device.source !== 'uv4-cdb'`.
+ * @returns {Promise<{ok: boolean, path?: string, text?: string, source?: string, error?: string}>}
  */
 export async function readDeviceHeader(run, device, { maxBytes = 256 * 1024 } = {}) {
-  if (!device?.includeFile) return { ok: false, error: '该器件没有头文件字段' }
+  const synth = getDeviceSynthesizedHeader(device)
+  if (device?.source && device.source !== 'uv4-cdb' && synth) {
+    return {
+      ok: true,
+      path: device.jsonPath || device.includeFile || `${device.name}.h`,
+      text: synth,
+      source: device.source,
+    }
+  }
+  if (!device?.includeFile) {
+    if (synth) {
+      return {
+        ok: true,
+        path: device.jsonPath || `${device.name}.h`,
+        text: synth,
+        source: device.source || 'json-fallback',
+      }
+    }
+    return { ok: false, error: '该器件没有头文件字段' }
+  }
   const include = await resolveC51IncludeDir(run)
-  if (!include.dir) return { ok: false, error: '找不到 C51\\INC 目录' }
+  if (!include.dir) {
+    if (synth) {
+      return {
+        ok: true,
+        path: device.jsonPath || device.includeFile || `${device.name}.h`,
+        text: synth,
+        source: device.source || 'json-fallback',
+      }
+    }
+    return { ok: false, error: '找不到 C51\\INC 目录' }
+  }
   const relative = join(device.includePath || '', device.includeFile)
   const target = resolve(include.dir, relative)
   const root = resolve(include.dir)
@@ -300,9 +638,19 @@ export async function readDeviceHeader(run, device, { maxBytes = 256 * 1024 } = 
     return { ok: false, error: '头文件路径越界（已拒绝）' }
   }
   const info = await stat(target).catch(() => undefined)
-  if (!info?.isFile()) return { ok: false, path: target, error: `头文件不存在: ${target}` }
+  if (!info?.isFile()) {
+    if (synth) {
+      return {
+        ok: true,
+        path: device.jsonPath || device.includeFile || `${device.name}.h`,
+        text: synth,
+        source: device.source || 'json-fallback',
+      }
+    }
+    return { ok: false, path: target, error: `头文件不存在: ${target}` }
+  }
   if (info.size > maxBytes) return { ok: false, path: target, error: `头文件过大（${info.size} 字节）` }
-  return { ok: true, path: target, text: await readFile(target, 'utf8') }
+  return { ok: true, path: target, text: await readFile(target, 'utf8'), source: 'uv4-cdb' }
 }
 
 /** SFR / sbit names declared by a device header (for prompts, not for editing). */

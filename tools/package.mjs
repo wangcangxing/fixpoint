@@ -35,6 +35,12 @@ const ENGINES = [
   'keil-flash.mjs',
   'keil-universal-flasher.mjs',
   'keil-pipeline.mjs',
+  'keil-firmware-verify.mjs',
+  'keil-symbol-locate.mjs',
+  'keil-serial-capture.mjs',
+  'keil-netlist-analyze.mjs',
+  'keil-pipeline-history.mjs',
+  'keil-pipeline-loop.mjs',
   'keil-memory-map.mjs',
   'keil-sfr-lint.mjs',
   'keil-sfr-lookup.mjs',
@@ -45,6 +51,19 @@ const ENGINES = [
   'keil-plugin-host.mjs',
   'keil-builtin-plugins.mjs',
   'keil-license.mjs',
+  'keil-uvsc.mjs',
+  'keil-serial-monitor.mjs',
+  'keil-workspace-tools.mjs',
+  'keil-credentials.mjs',
+  'keil-discovery-index.mjs',
+  'keil-completion-ignore.mjs',
+  'keil-compiler.mjs',
+  'keil-sdcc.mjs',
+  'keil-updater.mjs',
+  'keil-search.mjs',
+  'keil-project-ops.mjs',
+  'keil-proteus.mjs',
+  'keil-proteus-bridge.mjs',
 ]
 
 await rm(stage, { recursive: true, force: true })
@@ -55,6 +74,21 @@ for (const entry of ['electron-main.mjs', 'external-url.mjs', 'server.mjs', 'rou
 }
 for (const name of ENGINES) {
   await cp(join(root, name), join(stage, name))
+}
+
+const devicesSource = join(root, 'devices')
+let copiedDevices = false
+if (await stat(devicesSource).catch(() => null)) {
+  await cp(devicesSource, join(stage, 'devices'), { recursive: true })
+  copiedDevices = true
+}
+
+const uvscMcpSource = join(root, 'vendor', 'keil-uvsc-mcp', 'bin', 'KeilUvscMcp.exe')
+let copiedUvscMcp = false
+if ((await stat(uvscMcpSource).catch(() => null))?.isFile()) {
+  await mkdir(join(stage, 'bin'), { recursive: true })
+  await cp(uvscMcpSource, join(stage, 'bin', 'KeilUvscMcp.exe'))
+  copiedUvscMcp = true
 }
 
 // Rewrite `../keil-x.mjs` → `./keil-x.mjs` in the staged copy only.
@@ -97,7 +131,14 @@ await writeFile(join(stage, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`
 
 console.log(
   JSON.stringify(
-    { stage, rewroteImports: rewrites, engines: ENGINES.length, productName: pkg.productName ?? pkg.name },
+    {
+      stage,
+      rewroteImports: rewrites,
+      engines: ENGINES.length,
+      copiedDevices,
+      copiedUvscMcp,
+      productName: pkg.productName ?? pkg.name,
+    },
     null,
     2,
   ),

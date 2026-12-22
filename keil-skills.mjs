@@ -42,10 +42,38 @@ export const SKILL_ROOT_RANKS = {
 }
 
 /**
+ * Parse a frontmatter list value from inline YAML (`[a, b]`, `a, b`) and/or
+ * multi-line `- item` entries.
+ */
+function parseFrontmatterList(rawValue, listLines = []) {
+  const items = []
+  const seen = new Set()
+  const pushItem = (raw) => {
+    const clean = String(raw ?? '').trim().replace(/^["']|["']$/g, '').trim()
+    if (!clean) return
+    const key = clean.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    items.push(clean)
+  }
+
+  for (const entry of listLines) pushItem(entry)
+
+  let text = String(rawValue ?? '').trim()
+  if (text.startsWith('[') && text.endsWith(']')) {
+    text = text.slice(1, -1).trim()
+  }
+  if (text) {
+    for (const part of text.split(/[,，、]/)) pushItem(part)
+  }
+  return items
+}
+
+/**
  * Parse one skill file: frontmatter (`name`, `description`, `when-to-use`/
- * `whenToUse`, `disable-model-invocation`, `user-invocable`) plus a markdown body
- * that may contain a `<system>…</system>` section, the same shape Continue's
- * `parsePromptFile.ts` accepts.
+ * `whenToUse`, `tags`, `keywords`, `disable-model-invocation`, `user-invocable`)
+ * plus a markdown body that may contain a `<system>…</system>` section, the same
+ * shape Continue's `parsePromptFile.ts` accepts.
  */
 export function parseSkill(text, options = {}) {
   const {
@@ -63,9 +91,24 @@ export function parseSkill(text, options = {}) {
   let body = (match ? match[2] : raw).trim()
 
   const meta = {}
+  const metaLists = {}
+  let currentListKey = ''
   for (const line of frontRaw.split(/\r?\n/)) {
+    const listItem = /^\s+-\s+(.+)$/.exec(line) || (currentListKey ? /^-\s+(.+)$/.exec(line) : null)
+    if (listItem && currentListKey) {
+      if (!metaLists[currentListKey]) metaLists[currentListKey] = []
+      metaLists[currentListKey].push(listItem[1])
+      continue
+    }
     const entry = /^([A-Za-z_][\w-]*):\s*(.*)$/.exec(line)
-    if (entry) meta[entry[1].toLowerCase()] = entry[2].trim().replace(/^["']|["']$/g, '')
+    if (entry) {
+      const key = entry[1].toLowerCase()
+      const val = entry[2].trim()
+      meta[key] = val.replace(/^["']|["']$/g, '')
+      currentListKey = val === '' ? key : ''
+    } else if (line.trim()) {
+      currentListKey = ''
+    }
   }
 
   let system = ''
@@ -78,11 +121,15 @@ export function parseSkill(text, options = {}) {
   const fallback = fileName.replace(/\.(md|prompt)$/i, '')
   const name = (meta.name || fallback).trim()
   const description = (meta.description || meta.name || fallback).trim().slice(0, descriptionMaxLength)
+  const tags = parseFrontmatterList(meta.tags, metaLists.tags)
+  const keywords = parseFrontmatterList(meta.keywords, metaLists.keywords)
 
   return {
     name,
     description,
     whenToUse: (meta['when-to-use'] || meta.whentouse || meta.whenToUse || '').trim(),
+    tags,
+    keywords,
     // Two positive booleans, so callers never have to read frontmatter themselves.
     invocation: {
       modelInvocable: meta['disable-model-invocation'] !== 'true',
@@ -109,8 +156,8 @@ export function isUserInvocable(skill) {
 
 /** Keep only the fields a catalog is allowed to expose (no body, no system). */
 export function toSummary(skill) {
-  const { name, description, whenToUse, rank, source, provider, path, bytes, invocation } = skill
-  return { name, description, whenToUse, rank, source, provider, path, bytes, invocation }
+  const { name, description, whenToUse, tags = [], keywords = [], rank, source, provider, path, bytes, invocation } = skill
+  return { name, description, whenToUse, tags, keywords, rank, source, provider, path, bytes, invocation }
 }
 
 /** Walk up from `start` to the nearest ancestor holding `.git` (DSH's project root). */

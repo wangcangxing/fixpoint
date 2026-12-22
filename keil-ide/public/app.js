@@ -19,7 +19,14 @@ const state = {
   sources: null, // { declared, onDisk, orphans, headers }
   hex: null, // { exists, path, bytes, mtime, enabled }
   lastBuild: null, // last /api/build response
-  current: null, // { name, path, text }
+  current: null, // { name, path, text } — text is the disk-saved baseline of the active tab
+  tabs: [], // open multi-tabs: { path, name, savedText, text, dirty, mtimeMs, conflict, viewState, cursor, scrollTop }
+  activeTabPath: null, // active tab canonical path
+  breakpoints: new Map(), // Map<normPath, Map<lineNumber, { path, line, tickMark, address, expression }>>
+  debugPc: null, // { file, line, pcHex } | null
+  debugConnected: false,
+  debugDecorations: [],
+  lastSearchResults: [],
   lastReply: '', // last AI text, used by the apply button
   symbols: null, // C51 symbol index from /api/symbols
   tree: null, // µVision-like project tree from /api/project
@@ -522,6 +529,10 @@ function renderTreeNode(node, depth) {
   const row = document.createElement('div')
   row.className = 'node-row'
   row.style.paddingLeft = `${depth * 14 + 4}px`
+  row.dataset.kind = node.kind || ''
+  if (node.path) row.dataset.path = node.path
+  if (node.groupName) row.dataset.groupName = node.groupName
+  if (node.label) row.dataset.label = node.label
 
   const twisty = document.createElement('span')
   twisty.className = 'twisty'
@@ -572,6 +583,13 @@ function renderTreeNode(node, depth) {
       if (node.path) openFileByPath(node.path)
       else appendMessage('ai', t('打开文件'), t('{name} 没有解析到路径（头文件未找到）', { name: node.label }))
     }
+  }
+  if (node.kind === 'file' || node.kind === 'orphan') {
+    row.addEventListener('contextmenu', (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+      openTreeContextMenu(node, event.clientX, event.clientY)
+    })
   }
   return li
 }
@@ -1262,16 +1280,184 @@ function renderChatImages() {
   }
 }
 
-/* ---------- project + file operations ---------- */
+/* ---------- project + file operations (R1 Multi-Tab) ---------- */
+
+const TABS_STORE_KEY = 'fixpoint.tabs.v1'
+
+function normPathKey(path) {
+  return String(path ?? '').trim().replace(/\\/g, '/').toLowerCase()
+}
+
+function findTab(path) {
+  const key = normPathKey(path)
+  if (!key) return null
+  return state.tabs.find((tab) => normPathKey(tab.path) === key) ?? null
+}
+
+function activeTab() {
+  return findTab(state.activeTabPath)
+}
+
+function loadProjectTabsStore() {
+  try {
+    const raw = localStorage.getItem(TABS_STORE_KEY)
+    const parsed = raw ? JSON.parse(raw) : {}
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function saveProjectTabs(projectPath = state.settings?.project) {
+  const key = normPathKey(projectPath)
+  if (!key) return
+  try {
+    const store = loadProjectTabsStore()
+    store[key] = {
+      openPaths: state.tabs.map((tab) => tab.path),
+      activePath: state.activeTabPath || '',
+    }
+    localStorage.setItem(TABS_STORE_KEY, JSON.stringify(store))
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function saveTabSnapshot() {
+  const tab = activeTab()
+  if (!tab) return
+  if (state.editor) {
+    tab.text = state.editor.getValue()
+    tab.dirty = tab.text !== tab.savedText
+    if (typeof state.editor.saveViewState === 'function') {
+      tab.viewState = state.editor.saveViewState()
+    }
+    if (typeof state.editor.getPosition === 'function') {
+      const pos = state.editor.getPosition()
+      if (pos) tab.cursor = pos
+    }
+    if (typeof state.editor.getScrollTop === 'function') {
+      tab.scrollTop = state.editor.getScrollTop()
+    }
+  }
+  tab.mtimeMs = syncState.fileMtime ?? tab.mtimeMs ?? 0
+  tab.conflict = Boolean(syncState.conflict)
+}
+
+function activateTab(path) {
+  const tab = findTab(path)
+  if (!tab) return null
+  if (state.activeTabPath && normPathKey(state.activeTabPath) !== normPathKey(tab.path)) {
+    saveTabSnapshot()
+  }
+  state.activeTabPath = tab.path
+  state.current = { name: tab.name, path: tab.path, text: tab.savedText }
+  closeDiff()
+  state.dirty = Boolean(tab.dirty)
+  syncState.fileMtime = tab.mtimeMs ?? 0
+  syncState.conflict = Boolean(tab.conflict)
+  if (state.editor) {
+    const model = state.editor.getModel?.()
+    if (model && state.monaco?.editor?.setModelLanguage) {
+      state.monaco.editor.setModelLanguage(model, 'c51')
+    }
+    if (model && typeof model.setValue === 'function') {
+      model.setValue(tab.text)
+    } else if (typeof state.editor.setValue === 'function') {
+      state.editor.setValue(tab.text)
+    }
+    if (tab.viewState && typeof state.editor.restoreViewState === 'function') {
+      state.editor.restoreViewState(tab.viewState)
+    } else {
+      if (tab.cursor && typeof state.editor.setPosition === 'function') {
+        state.editor.setPosition(tab.cursor)
+      }
+      if (Number.isFinite(tab.scrollTop) && typeof state.editor.setScrollTop === 'function') {
+        state.editor.setScrollTop(tab.scrollTop)
+      }
+    }
+  }
+  renderTree()
+  renderFileChip()
+  renderEditorDebugDecorations()
+  saveProjectTabs()
+  return tab
+}
+
+function closeTab(path = state.activeTabPath, { force = false } = {}) {
+  const key = normPathKey(path)
+  const index = state.tabs.findIndex((tab) => normPathKey(tab.path) === key)
+  if (index < 0) {
+    if (!state.current) return false
+    if (!force && state.dirty && !confirm(t('{name} 还有没保存的修改，确定要关掉吗？', { name: state.current.name }))) {
+      return false
+    }
+    state.current = null
+    state.activeTabPath = null
+    state.dirty = false
+    if (state.editor) state.editor.setValue('')
+    renderTree()
+    renderFileChip()
+    renderEditorDebugDecorations()
+    return true
+  }
+  const tab = state.tabs[index]
+  if (normPathKey(state.activeTabPath) === key) saveTabSnapshot()
+  if (!force && tab.dirty && !confirm(t('{name} 还有没保存的修改，确定要关掉吗？', { name: tab.name }))) {
+    return false
+  }
+  state.tabs.splice(index, 1)
+  if (state.diffTarget && normPathKey(state.diffTarget) === key) closeDiff()
+  if (normPathKey(state.activeTabPath) === key) {
+    if (state.tabs.length > 0) {
+      const next = state.tabs[Math.min(index, state.tabs.length - 1)]
+      state.activeTabPath = null
+      activateTab(next.path)
+    } else {
+      state.activeTabPath = null
+      state.current = null
+      state.dirty = false
+      syncState.fileMtime = 0
+      syncState.conflict = false
+      if (state.editor) state.editor.setValue('')
+      renderTree()
+      renderFileChip()
+      renderEditorDebugDecorations()
+    }
+  } else {
+    renderFileChip()
+  }
+  saveProjectTabs()
+  return true
+}
 
 async function loadProject(project, { keepFile = false } = {}) {
   const target = project || state.settings.project
-  if (!target) return
-  const projectChanged = !state.info || String(state.settings.project).toLowerCase() !== String(target).toLowerCase()
+  if (!target) return false
+  const prevProject = state.info ? state.settings.project : ''
+  const projectChanged = !state.info || normPathKey(prevProject) !== normPathKey(target)
+  if (state.info && projectChanged) {
+    saveTabSnapshot()
+    const hasDirty = state.tabs.some((tab) => tab.dirty) || state.dirty
+    if (hasDirty && !confirm(t('当前工程有未保存的标签页，确定要切换工程并放弃未保存修改吗？'))) {
+      return false
+    }
+    saveProjectTabs(prevProject)
+    state.tabs = []
+    state.activeTabPath = null
+    state.current = null
+    state.dirty = false
+    syncState.fileMtime = 0
+    syncState.conflict = false
+    state.debugPc = null
+    if (state.editor) state.editor.setValue('')
+    renderFileChip()
+    renderEditorDebugDecorations()
+  }
   const data = await api(`/api/project?project=${encodeURIComponent(target)}`)
   if (data.error) {
     appendMessage('err', t('工程'), data.error)
-    return
+    return false
   }
   state.settings.project = target
   state.info = data.info
@@ -1290,31 +1476,70 @@ async function loadProject(project, { keepFile = false } = {}) {
     data.sources.declared.find((n) => /\.c$/i.test(n)) || data.sources.declared[0] || data.sources.onDisk[0]
   // `keepFile` is for refreshes triggered by an external change: reopening the
   // first source would yank the file the user is actually editing.
-  if (firstSource && !keepFile) await openFile(firstSource)
+  if (!keepFile) {
+    let restored = false
+    if (projectChanged || state.tabs.length === 0) {
+      const saved = loadProjectTabsStore()[normPathKey(target)]
+      if (saved && Array.isArray(saved.openPaths) && saved.openPaths.length > 0) {
+        for (const openPath of saved.openPaths) {
+          const opened = await openFileByPath(openPath, { silent: true })
+          if (opened) restored = true
+        }
+        if (restored && saved.activePath && findTab(saved.activePath)) {
+          activateTab(saved.activePath)
+        }
+      }
+    }
+    if (!restored && firstSource && !state.current) {
+      await openFile(firstSource)
+    }
+  }
+  return true
 }
 
 /** Open one absolute path (a project source, or a header under an include root). */
-async function openFileByPath(path) {
+async function openFileByPath(path, { forceReload = false, silent = false } = {}) {
+  const existing = findTab(path)
+  if (existing && !forceReload) {
+    activateTab(existing.path)
+    return { ok: true, path: existing.path, text: existing.text, mtimeMs: existing.mtimeMs, cached: true }
+  }
   const data = await api(
     `/api/file?project=${encodeURIComponent(state.settings.project)}&path=${encodeURIComponent(path)}`,
   )
   if (data.error) {
-    appendMessage('err', t('打开文件'), `${path}\n${data.error}`)
+    if (!silent) appendMessage('err', t('打开文件'), `${path}\n${data.error}`)
     return undefined
   }
-  state.current = { name: baseName(data.path), path: data.path, text: data.text }
-  closeDiff()
-  state.dirty = false
-  syncState.fileMtime = data.mtimeMs ?? 0
-  syncState.conflict = false
-  if (state.editor) {
-    const model = state.editor.getModel()
-    state.monaco.editor.setModelLanguage(model, 'c51')
-    model.setValue(data.text)
-    state.editor.setPosition({ lineNumber: 1, column: 1 })
+  if (state.activeTabPath && normPathKey(state.activeTabPath) !== normPathKey(data.path)) {
+    saveTabSnapshot()
   }
-  renderTree()
-  renderFileChip()
+  let tab = findTab(data.path)
+  if (tab) {
+    tab.name = baseName(data.path)
+    tab.path = data.path
+    tab.savedText = data.text
+    tab.text = data.text
+    tab.dirty = false
+    tab.mtimeMs = data.mtimeMs ?? 0
+    tab.conflict = false
+  } else {
+    tab = {
+      path: data.path,
+      name: baseName(data.path),
+      savedText: data.text,
+      text: data.text,
+      dirty: false,
+      mtimeMs: data.mtimeMs ?? 0,
+      conflict: false,
+      viewState: null,
+      cursor: { lineNumber: 1, column: 1 },
+      scrollTop: 0,
+    }
+    state.tabs.push(tab)
+  }
+  state.activeTabPath = null
+  activateTab(tab.path)
   return data
 }
 
@@ -1338,6 +1563,15 @@ async function saveCurrent() {
   state.current.text = text
   state.dirty = false
   if (data.mtimeMs) syncState.fileMtime = data.mtimeMs
+  syncState.conflict = false
+  const tab = activeTab()
+  if (tab) {
+    tab.savedText = text
+    tab.text = text
+    tab.dirty = false
+    if (data.mtimeMs) tab.mtimeMs = data.mtimeMs
+    tab.conflict = false
+  }
   renderFileChip()
   appendMessage(
     'ai',
@@ -1447,6 +1681,109 @@ function flashStartUi(running) {
   $('btn-flash-start').textContent = running ? t('烧录中…') : t('开始烧录')
 }
 
+let flashModeBaudEdited = false
+
+function setFlashFieldVisible(id, visible) {
+  const el = $(id)
+  if (!el) return
+  el.classList.toggle('hidden', !visible)
+  el.style.display = visible ? '' : 'none'
+}
+
+function ensureFlashBaudOptions(bauds) {
+  const select = $('flash-baud')
+  if (!select) return
+  const existing = new Set([...select.options].map((option) => option.value))
+  for (const baud of bauds) {
+    const val = String(baud)
+    if (existing.has(val)) continue
+    const option = document.createElement('option')
+    option.value = val
+    option.textContent = val
+    select.appendChild(option)
+    existing.add(val)
+  }
+}
+
+function updateFlashModalForMode() {
+  const mode = $('flash-mode')?.value || 'stc-native'
+  const transport = $('flash-transport')?.value || 'usb'
+  const isSwd = mode === 'stm32-swd'
+  const isWch = mode === 'wch'
+  const isEsp = mode === 'esp'
+  const isAvr = mode === 'avr'
+  const isStm32Isp = mode === 'stm32-isp'
+  const isStcNative = mode === 'stc-native'
+  const isC51 = mode === 'c51'
+  const showSerial = !isSwd && (!isWch || transport === 'serial')
+
+  setFlashFieldVisible('flash-probe-field', isSwd)
+  setFlashFieldVisible('flash-transport-field', isWch)
+  setFlashFieldVisible('flash-address-field', isSwd || isEsp)
+  setFlashFieldVisible('flash-port-field', showSerial)
+  setFlashFieldVisible('btn-flash-ports', showSerial)
+  setFlashFieldVisible('flash-baud-field', showSerial)
+  setFlashFieldVisible('flash-protocol-field', isStcNative)
+  setFlashFieldVisible('flash-autoreset-field', isStcNative)
+
+  const addrInput = $('flash-address')
+  if (addrInput) {
+    addrInput.placeholder = isEsp ? '0x0 (App 常用 0x10000)' : '0x08000000'
+  }
+
+  if (showSerial) {
+    const baudSelect = $('flash-baud')
+    if (isEsp) {
+      ensureFlashBaudOptions([57600, 115200, 230400, 460800, 921600])
+      if (!flashModeBaudEdited && baudSelect && [...baudSelect.options].some((o) => o.value === '460800')) {
+        baudSelect.value = '460800'
+      }
+    } else if (isAvr || isWch || isStm32Isp || isC51) {
+      ensureFlashBaudOptions([9600, 19200, 38400, 57600, 115200])
+      if (!flashModeBaudEdited && baudSelect && [...baudSelect.options].some((o) => o.value === '115200')) {
+        baudSelect.value = '115200'
+      }
+    } else if (isStcNative) {
+      const rememberedBaud = state.flashStatus?.flash?.baud
+      if (!flashModeBaudEdited && baudSelect && rememberedBaud && [...baudSelect.options].some((o) => o.value === String(rememberedBaud))) {
+        baudSelect.value = String(rememberedBaud)
+      }
+    }
+  }
+
+  const tip = $('flash-tip')
+  if (tip) {
+    if (isSwd) {
+      tip.innerHTML = 'STM32 SWD 模式：请仅连接 <b>3.3V SWDIO / SWCLK / GND</b>（无需选择 COM 口）；烧录基址留空默认 <code>0x08000000</code>。'
+    } else if (isWch) {
+      tip.innerHTML = transport === 'serial'
+        ? '沁恒 WCH (CH32 / CH5xx) 串口 ISP：上电前请按住 <b>BOOT</b> 键进入 Bootloader，仅使用 <b>3.3V</b> TX/RX 接线，默认波特率 <code>115200</code>。'
+        : '沁恒 WCH (CH32 / CH5xx) USB ISP 直连：上电前请按住 <b>BOOT</b> 键（或短接 BOOT 引脚）再接入 USB，无需选择 COM 口。'
+    } else if (isEsp) {
+      tip.innerHTML = 'ESP32 / ESP8266 模式：仅支持 <b>3.3V 电平</b>（严禁 5V 直连）；若未自动进入下载模式，请按住 <b>BOOT</b> 再短按 <b>EN/RST</b>，默认波特率 <code>460800</code>。'
+    } else if (isAvr) {
+      tip.innerHTML = 'AVR / Arduino 模式：请确认开发板供电电压（3.3V / 5V）匹配，默认波特率 <code>115200</code>（老款 Arduino Nano Bootloader 请选择 <code>57600</code>）。'
+    } else if (isStm32Isp) {
+      tip.innerHTML = 'STM32 串口 ISP 模式：仅支持 <b>3.3V 串口</b>（严禁 5V 直连）；烧录前请将 <b>BOOT0=1</b> 并复位，烧录完成后恢复 BOOT0=0。'
+    } else if (isC51) {
+      tip.innerHTML = 'STC 8051 (通用 c51) 模式：点击「开始烧录」后请给单片机<b>断电再上电</b>（冷启动）以触发 ISP 握手；<b>不要把 5V 串口直连 3.3V 芯片</b>。'
+    } else {
+      tip.innerHTML = '点击「开始烧录」后，请给单片机<b>断电再上电</b>（冷启动）以触发 ISP 握手。本功能只面向 STC / 8051；<b>不要把 5V 串口直连 3.3V 芯片</b>。'
+    }
+  }
+
+  const hint = $('flash-hint')
+  if (hint) {
+    if (isSwd) hint.textContent = t('使用当前工程固件（或 .bin）经 pyOCD / SWD 探针烧录')
+    else if (isWch) hint.textContent = t('使用当前工程固件经 wch_isp（USB / 串口 ISP）烧录')
+    else if (isEsp) hint.textContent = t('使用当前工程固件经 esptool 串口烧录')
+    else if (isAvr) hint.textContent = t('使用当前工程 hex 经 STK500 / Arduino Bootloader 烧录')
+    else if (isStm32Isp) hint.textContent = t('使用当前工程固件经 STM32 UART Bootloader 烧录')
+    else if (isC51) hint.textContent = t('使用当前工程的 hex；经 Universal MCU Flasher (c51) 烧录')
+    else hint.textContent = t('使用当前工程的 hex；引擎来自你本机的 stcgal')
+  }
+}
+
 /** GET /api/flash/status → refresh engine chip, COM list and remembered choices. */
 async function refreshFlashStatus({ resetLog = false } = {}) {
   const [data, uData] = await Promise.all([
@@ -1469,6 +1806,20 @@ async function refreshFlashStatus({ resetLog = false } = {}) {
   fillSelect($('flash-baud'), (data.bauds ?? []).map((baud) => ({ value: baud, text: String(baud) })), data.flash?.baud ?? 115200)
   fillSelect($('flash-protocol'), (data.protocols ?? []).map((protocol) => ({ value: protocol, text: protocol })), data.flash?.protocol ?? 'auto')
   $('flash-autoreset').checked = data.flash?.autoreset === true
+  const probeSelect = $('flash-probe')
+  if (probeSelect) {
+    const probeItems = [{ value: '', text: t('自动检测默认探针') }]
+    for (const probe of uData?.probes ?? []) {
+      const value = probe?.uid || probe?.id || probe?.name || ''
+      if (!value) continue
+      const label = probe.name && probe.uid && probe.name !== probe.uid
+        ? `${probe.name} (${probe.uid})`
+        : (probe.name || probe.uid || probe.id)
+      probeItems.push({ value, text: label })
+    }
+    fillSelect(probeSelect, probeItems)
+  }
+  updateFlashModalForMode()
   if (data.busy) {
     flashStartUi(true)
     $('flash-status').textContent = t('烧录任务仍在进行（关闭弹层期间不会续传日志）')
@@ -1562,6 +1913,7 @@ async function pickUniversalFlasherDir({ fromModal = false } = {}) {
 
 async function openFlash() {
   $('flash-modal').classList.remove('hidden')
+  updateFlashModalForMode()
   if (!state.flashStatus || state.flashStatus.busy) {
     state.flashStatus = await refreshFlashStatus({ resetLog: true })
   }
@@ -1629,7 +1981,9 @@ async function consumeFlashStream(response) {
 
 async function startFlash() {
   const mode = $('flash-mode')?.value || 'stc-native'
-  const port = $('flash-port').value
+  const transport = $('flash-transport')?.value || 'usb'
+  const usesSerial = mode !== 'stm32-swd' && !(mode === 'wch' && transport !== 'serial')
+  const port = usesSerial ? ($('flash-port')?.value || '') : ''
   if (!state.settings.project) {
     flashLog(t('没有打开工程：先新建或打开一个 .uvproj'))
     return
@@ -1643,7 +1997,7 @@ async function startFlash() {
       flashLog(t('未选择 COM 口：点「刷新」扫描串口'))
       return
     }
-  } else if (['c51', 'stm32-isp', 'esp', 'avr'].includes(mode) && !port) {
+  } else if (usesSerial && !port) {
     flashLog(t('未选择 COM 口：点「刷新」扫描串口'))
     return
   }
@@ -1653,9 +2007,12 @@ async function startFlash() {
   $('flash-status').style.color = ''
   $('flash-log').textContent = ''
   const target = $('flash-target')?.value?.trim() || ''
+  const address = $('flash-address')?.value?.trim() || ''
+  const probeId = $('flash-probe')?.value || ''
+  const baud = usesSerial ? (Number($('flash-baud')?.value) || 115200) : undefined
   flashLog(t('开始烧录: {port} · {baud} · {protocol}', {
-    port: port || mode,
-    baud: $('flash-baud').value,
+    port: usesSerial ? (port || mode) : (mode === 'stm32-swd' ? (probeId || 'SWD') : `WCH-${transport.toUpperCase()}`),
+    baud: usesSerial ? baud : (address || 'auto'),
     protocol: mode === 'stc-native' ? $('flash-protocol').value : `${mode}${target ? ` (${target})` : ''}`,
   }))
   try {
@@ -1664,16 +2021,18 @@ async function startFlash() {
       ? {
           project: state.settings.project,
           port,
-          baud: Number($('flash-baud').value) || 115200,
+          baud,
           protocol: $('flash-protocol').value,
           autoreset: $('flash-autoreset').checked,
         }
       : {
           project: state.settings.project,
           mode,
-          port,
-          baud: Number($('flash-baud').value) || 115200,
-          target: target || undefined,
+          ...(usesSerial ? { port, baud } : {}),
+          ...(target ? { target } : {}),
+          ...(mode === 'stm32-swd' && probeId ? { probeId } : {}),
+          ...((mode === 'stm32-swd' || mode === 'esp') && address ? { address } : {}),
+          ...(mode === 'wch' ? { transport } : {}),
         }
     const response = await fetch(endpoint, {
       method: 'POST',
@@ -1798,6 +2157,21 @@ function renderSkillHint() {
   hint.title = hint.textContent
 }
 
+function applySkillBadge(box, skill, skillAuto) {
+  const name = String(skill ?? '').trim()
+  if (!box || !name) return
+  const meta = box.querySelector('.meta')
+  if (!meta) return
+  let badge = meta.querySelector('.skill-badge')
+  if (!badge) {
+    badge = document.createElement('span')
+    badge.className = 'skill-badge'
+    meta.appendChild(badge)
+  }
+  badge.textContent = skillAuto ? `${name} · ${t('自动')}` : name
+  badge.title = skillAuto ? t('自动匹配技能: {name}', { name }) : t('已使用技能: {name}', { name })
+}
+
 async function send() {
   if (state.chatAbort) return
   // `/skill-name rest…` picks a skill for this one message (Continue-style slash
@@ -1870,8 +2244,11 @@ async function send() {
       let lastRender = 0
       let finishReason = ''
       let charLimit = 0
+      let usedSkill = ''
+      let usedSkillAuto = false
       const finalizeStream = () => {
         state.lastReply = full
+        if (usedSkill) applySkillBadge(box, usedSkill, usedSkillAuto)
         if (reasoning) setThinkText(box, reasoning)
         if (full) {
           box.setBody(full)
@@ -1937,6 +2314,19 @@ async function send() {
               resPre.className = 'tool-result-pre'
               resPre.textContent = JSON.stringify(payload.toolResult.result ?? {}, null, 2).slice(0, 1800)
               det.appendChild(resPre)
+            }
+            if (
+              payload.toolResult.ok &&
+              (payload.toolResult.name === 'keil_write_file' || payload.toolResult.name === 'keil_patch_file') &&
+              payload.toolResult.result?.path
+            ) {
+              const targetTab = findTab(payload.toolResult.result.path)
+              if (targetTab && !targetTab.dirty) {
+                openFileByPath(targetTab.path, { forceReload: true }).catch(() => {})
+              }
+              if (state.settings?.project) {
+                loadProject(state.settings.project, { keepFile: true }).catch(() => {})
+              }
             }
           }
           if (payload.toolApproval) {
@@ -2012,6 +2402,8 @@ async function send() {
           if (payload.usage) usage = payload.usage
           if (payload.limit) charLimit = Number(payload.limit)
           if (payload.finishReason) finishReason = String(payload.finishReason)
+          if (typeof payload.skill === 'string') usedSkill = payload.skill
+          if (payload.skillAuto !== undefined) usedSkillAuto = Boolean(payload.skillAuto)
         }
       }
       for (;;) {
@@ -2044,6 +2436,7 @@ async function send() {
           // ignore a partial frame at EOF
         }
       }
+      }
       await consumeSse(response)
       finalizeStream()
       return
@@ -2053,6 +2446,7 @@ async function send() {
     state.lastReply = data.text || ''
     if (data.ok) {
       const box = appendMessage('ai', `AI · ${data.model || ai.model || ''}`, '')
+      if (data.skill) applySkillBadge(box, data.skill, Boolean(data.skillAuto))
       const reasoning = data.reasoning ?? ''
       if (reasoning) setThinkText(box, reasoning)
       if (data.text) {
@@ -2141,7 +2535,7 @@ async function applyReply() {
   // Reopen by the FULL path the server wrote, not by basename: /api/file also writes
   // files opened from outside the project, and `openFile(basename)` resolved those
   // against the project dir, so the just-written file failed to open.
-  await openFileByPath(data.path)
+  await openFileByPath(data.path, { forceReload: true })
 }
 
 /* ---------- AI diff: 当前文件 ↔ 回复里的代码块（并排、增绿删红） ---------- */
@@ -2264,7 +2658,7 @@ async function applyDiff() {
   appendMessage('ai', t('已保存 {name}', { name: baseName(data.path) }), `${t('{bytes} 字节', { bytes: data.bytes })} · ${encodingNote(data.bomFree)}${backupNote(data)}`)
   // Full path for the same reason as applyReply(): the diff target may be a file the
   // user opened from outside the project, and a basename would be resolved inside it.
-  await openFileByPath(data.path)
+  await openFileByPath(data.path, { forceReload: true })
 }
 
 /** Resolve a reply's `FILE:` value to an absolute path (project-relative or absolute). */
@@ -2480,13 +2874,31 @@ async function refreshDiagnostics(settings) {
   $('about-settings-file').value = settings?.paths?.settingsFile ?? ''
   const doctor = await api('/api/doctor').catch(() => null)
   state.doctor = doctor
-  $('about-doctor').textContent = doctor
-    ? [
-        t('编译器: {path}', { path: doctor.uv4Path || t('(未找到)') }),
-        t('来源: {source}    版本: {version}', { source: doctor.uv4Source || '-', version: doctor.c51Version || '-' }),
-        t('头文件根: {path}', { path: doctor.c51Root || '-' }),
-      ].join('\n')
-    : t('(诊断接口不可用)')
+  if (doctor) {
+    const lines = [
+      t('编译器: {path}', { path: doctor.uv4Path || t('(未找到)') }),
+      t('来源: {source}    版本: {version}', { source: doctor.uv4Source || '-', version: doctor.c51Version || '-' }),
+      t('头文件根: {path}', { path: doctor.c51Root || '-' }),
+    ]
+    if (doctor.compilers?.keil) {
+      const k = doctor.compilers.keil
+      lines.push(t('Keil 后端: {status} ({path})', {
+        status: k.available ? t('可用') : t('不可用'),
+        path: k.uv4Path || '-',
+      }))
+    }
+    if (doctor.compilers?.sdcc) {
+      const s = doctor.compilers.sdcc
+      lines.push(t('SDCC 后端: {status} · {version} ({path})', {
+        status: s.available ? t('可用') : t('不可用'),
+        version: s.version || '-',
+        path: s.sdccPath || '-',
+      }))
+    }
+    $('about-doctor').textContent = lines.join('\n')
+  } else {
+    $('about-doctor').textContent = t('(诊断接口不可用)')
+  }
   const tokens = await api('/api/tokens').catch(() => null)
   const about = $('about-tokens')
   if (about) {
@@ -2664,6 +3076,11 @@ async function openSettings() {
   $('ai-inline-disable-thinking').checked = inline.disableThinking !== false
   $('ai-inline-prompt-tokens').value = inline.maxPromptTokens ?? 2048
   $('ai-inline-partial').value = inline.partialMs ?? 350
+  if ($('ai-inline-disable-files')) {
+    $('ai-inline-disable-files').value = Array.isArray(inline.disableInFiles)
+      ? inline.disableInFiles.join('\n')
+      : String(inline.disableInFiles ?? '')
+  }
   const inlineKey = $('ai-inline-key')
   inlineKey.value = ''
   inlineKey.placeholder = settings.ai.inlineApiKeySet
@@ -2698,6 +3115,31 @@ async function openSettings() {
   // --- 烧录（STC ISP）---
   $('flash-python').value = settings.flash?.python ?? ''
   if ($('flash-universal-dir')) $('flash-universal-dir').value = settings.flash?.universalDir ?? ''
+
+  // --- 资源发现索引 ---
+  discoveryIndexesDraft = Array.isArray(settings.discovery?.indexes)
+    ? settings.discovery.indexes.map((entry) => ({
+        name: String(entry?.name ?? ''),
+        url: String(entry?.url ?? ''),
+        enabled: entry?.enabled !== false,
+      }))
+    : []
+  renderDiscoveryIndexes()
+  if ($('discovery-status')) $('discovery-status').textContent = ''
+
+  // --- 编译器后端 ---
+  const compiler = settings.compiler ?? {}
+  if ($('compiler-backend')) $('compiler-backend').value = compiler.backend ?? 'keil'
+  if ($('compiler-sdcc-path')) $('compiler-sdcc-path').value = compiler.sdccPath ?? ''
+  if ($('compiler-model')) $('compiler-model').value = compiler.model ?? 'small'
+
+  // --- 自动更新 ---
+  const updater = settings.updater ?? {}
+  if ($('updater-enabled')) $('updater-enabled').checked = updater.enabled === true
+  if ($('updater-autodownload')) $('updater-autodownload').checked = updater.autoDownload === true
+  if ($('updater-channel')) $('updater-channel').value = updater.channel ?? 'latest'
+  if ($('updater-feed-url')) $('updater-feed-url').value = updater.feedUrl ?? ''
+  api('/api/updater/status').then(renderUpdaterStatus).catch(() => renderUpdaterStatus(null))
 
   // --- 预设提示词（外挂文件，可在界面里改）---
   const prompts = settings.prompts ?? {}
@@ -2742,6 +3184,10 @@ function formSettingsPatch() {
       disableThinking: $('ai-inline-disable-thinking').checked,
       maxPromptTokens: Number($('ai-inline-prompt-tokens').value) || 2048,
       partialMs: Number($('ai-inline-partial').value) || 350,
+      disableInFiles: ($('ai-inline-disable-files')?.value ?? '')
+        .split(/\r?\n|,/)
+        .map((entry) => entry.trim())
+        .filter(Boolean),
     },
   }
   const inlineKey = $('ai-inline-key').value.trim()
@@ -2801,11 +3247,24 @@ function formSettingsPatch() {
     prompts: {
       file: $('prompts-file').value.trim(),
     },
+    discovery: {
+      indexes: discoveryIndexesDraft,
+    },
+    compiler: {
+      backend: $('compiler-backend')?.value || 'keil',
+      sdccPath: $('compiler-sdcc-path')?.value?.trim() ?? '',
+      model: $('compiler-model')?.value || 'small',
+    },
+    updater: readUpdaterForm(),
   }
 }
 
 async function saveSettings() {
   const saved = await post('/api/settings', formSettingsPatch())
+  if (saved.error) {
+    $('settings-status').textContent = t('保存失败: {error}', { error: saved.error })
+    return
+  }
   state.settings = { ...state.settings, ...saved }
   state.ai = saved.ai
   // The server redacts keys, so rebuild the list from what it returned: the typed
@@ -2826,6 +3285,8 @@ async function saveSettings() {
   await loadPresets()
   await refreshSkillsAdmin()
   await refreshPresetsAdmin()
+  await refreshDiagnostics(state.settings)
+  api('/api/updater/status').then(renderUpdaterStatus).catch(() => {})
   startSync()
   $('settings-status').textContent = t('已保存到 settings.json')
 }
@@ -3181,6 +3642,7 @@ function registerInlineCompletion(monaco) {
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             project: state.settings.project,
+            filePath: state.current?.path ?? '',
             prefix,
             suffix,
             multilineMode: config.multiline,
@@ -3306,6 +3768,7 @@ function startMonaco() {
       language: 'c51',
       theme: monacoThemeName(currentUiTheme()),
       automaticLayout: true,
+      glyphMargin: true,
       fontSize: 13,
       minimap: { enabled: false },
       scrollBeyondLastLine: false,
@@ -3313,13 +3776,24 @@ function startMonaco() {
     })
     state.editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveCurrent())
     state.editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyS, () => saveAs())
+    state.editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyF, () => openSearchModal())
+    state.editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyW, () => closeTab())
     state.editor.addCommand(monaco.KeyCode.F7, () => build('build'))
     // Track "has unsaved edits" so the external-change watcher knows whether it may
     // reload the file silently or must ask first.
     state.editor.onDidChangeModelContent(() => {
-      if (state.current) state.dirty = state.editor.getValue() !== state.current.text
+      if (state.current) {
+        const value = state.editor.getValue()
+        state.dirty = value !== state.current.text
+        const tab = activeTab()
+        if (tab) {
+          tab.text = value
+          tab.dirty = state.dirty
+        }
+      }
       renderFileChip()
     })
+    state.editor.onMouseDown((event) => handleEditorMouseDown(event))
     registerC51Intelligence(monaco)
     registerInlineCompletion(monaco)
       resolve()
@@ -3667,11 +4141,13 @@ async function pollSync() {
 /** A file changed on disk: read it in, unless this window has unsaved edits. */
 async function handleExternalChange(path) {
   if (!state.dirty) {
-    await openFileByPath(path)
+    await openFileByPath(path, { forceReload: true })
     setSyncNotice(t('已自动读入外部改动'), '', t('{time} 重新读取了 {path}', { time: formatTime(new Date().toISOString()), path }))
     return
   }
   syncState.conflict = true
+  const tab = findTab(path)
+  if (tab) tab.conflict = true
   setSyncChip(
     t('有冲突：文件被外部改过'),
     'bad',
@@ -3823,23 +4299,66 @@ async function refreshPresetsAdmin() {
 /** Toolbar chip: which file is open, and whether it has unsaved edits. */
 function renderFileChip() {
   const chip = $('file-chip')
-  if (!chip) return
   const current = state.current
-  chip.textContent = current
-    ? `${t('文件: {name}', { name: current.name })}${state.dirty ? t(' ● 未保存') : ''}`
-    : t('文件: 未打开')
-  chip.className = `chip ${state.dirty ? 'bad' : current ? '' : 'dim'}`
-  chip.title = current ? `${current.path}\n${t('（● = 还没保存）')}` : t('用左侧的"打开"按钮选一个文件')
-  const tab = $('file-tab')
-  const empty = $('empty-state')
-  if (tab) {
-    tab.classList.toggle('hidden', !current)
-    $('file-tab-name').textContent = current?.name ?? ''
-    $('file-tab-path').textContent = current?.path ?? ''
-    $('file-tab-dirty').classList.toggle('hidden', !state.dirty)
-    tab.title = current?.path ?? ''
+  if (chip) {
+    chip.textContent = current
+      ? `${t('文件: {name}', { name: current.name })}${state.dirty ? t(' ● 未保存') : ''}`
+      : t('文件: 未打开')
+    chip.className = `chip ${state.dirty ? 'bad' : current ? '' : 'dim'}`
+    chip.title = current ? `${current.path}\n${t('（● = 还没保存）')}` : t('用左侧的"打开"按钮选一个文件')
   }
-  if (empty) empty.classList.toggle('hidden', Boolean(current))
+  const tabBar = $('file-tab')
+  const tabsList = $('file-tabs-list')
+  const empty = $('empty-state')
+  const hasTabs = (state.tabs?.length ?? 0) > 0 || Boolean(current)
+  if (tabsList) {
+    tabsList.textContent = ''
+    for (const item of state.tabs ?? []) {
+      const isActive = normPathKey(item.path) === normPathKey(state.activeTabPath)
+      const tabEl = document.createElement('div')
+      tabEl.className = `editor-tab${isActive ? ' active' : ''}`
+      tabEl.setAttribute('role', 'tab')
+      tabEl.dataset.path = item.path
+      tabEl.setAttribute('aria-selected', isActive ? 'true' : 'false')
+      tabEl.title = item.path
+
+      const nameEl = document.createElement('span')
+      nameEl.className = 'editor-tab-name'
+      nameEl.textContent = item.name
+
+      const dirtyEl = document.createElement('span')
+      dirtyEl.className = `editor-tab-dirty${item.dirty ? '' : ' hidden'}`
+      dirtyEl.textContent = '●'
+
+      const closeBtn = document.createElement('button')
+      closeBtn.type = 'button'
+      closeBtn.className = 'editor-tab-close'
+      closeBtn.title = t('关闭标签')
+      closeBtn.textContent = '×'
+      closeBtn.onclick = (event) => {
+        event.stopPropagation()
+        closeTab(item.path)
+      }
+
+      tabEl.onclick = () => activateTab(item.path)
+      tabEl.addEventListener('auxclick', (event) => {
+        if (event.button === 1) {
+          event.preventDefault()
+          closeTab(item.path)
+        }
+      })
+      tabEl.append(nameEl, dirtyEl, closeBtn)
+      tabsList.appendChild(tabEl)
+    }
+  }
+  if (tabBar) {
+    tabBar.classList.toggle('hidden', !hasTabs)
+    if ($('file-tab-name')) $('file-tab-name').textContent = current?.name ?? ''
+    if ($('file-tab-path')) $('file-tab-path').textContent = current?.path ?? ''
+    if ($('file-tab-dirty')) $('file-tab-dirty').classList.toggle('hidden', !state.dirty)
+    tabBar.title = current?.path ?? ''
+  }
+  if (empty) empty.classList.toggle('hidden', hasTabs)
 }
 
 /** Create a source file in the project; optionally declare it in the .uvproj. */
@@ -3950,13 +4469,7 @@ async function saveAs() {
 
 /** Close the file in the editor (the buffer stays on disk). */
 function closeFile() {
-  if (!state.current) return
-  if (state.dirty && !confirm(t('{name} 还有没保存的修改，确定要关掉吗？', { name: state.current.name }))) return
-  state.current = null
-  state.dirty = false
-  if (state.editor) state.editor.setValue('')
-  renderTree()
-  renderFileChip()
+  closeTab(state.activeTabPath)
 }
 
 /* ---------- 新建工程：器件库选择 ---------- */
@@ -4224,10 +4737,11 @@ async function loadWorkspace() {
     }
     row.appendChild(remove)
     row.onclick = async () => {
+      const ok = await loadProject(member.absPath)
+      if (!ok) return
       await post('/api/settings', { project: member.absPath })
       state.settings.project = member.absPath
       await refreshProjectSelect()
-      await loadProject(member.absPath)
       startSync()
       await loadWorkspace()
     }
@@ -4807,13 +5321,24 @@ async function devPlugins() {
   }
 }
 
+let pipelineAbortController = null
+
+function abortPipeline() {
+  if (pipelineAbortController) pipelineAbortController.abort()
+}
+
 async function devPipeline(dryRun) {
   const id = 'dev-pipeline-output'
   const mode = $('dev-pipeline-mode').value
   const dryButton = $('btn-dev-pipeline-dry')
   const runButton = $('btn-dev-pipeline-run')
+  const abortButton = $('btn-dev-pipeline-abort')
+  if (pipelineAbortController) pipelineAbortController.abort()
+  const controller = new AbortController()
+  pipelineAbortController = controller
   if (dryButton) dryButton.disabled = true
   if (runButton) runButton.disabled = true
+  if (abortButton) abortButton.disabled = false
   try {
     clearDevOutput(id)
     const statusLabels = {
@@ -4828,6 +5353,9 @@ async function devPipeline(dryRun) {
       { key: 'build', label: t('编译') },
       { key: 'artifact', label: t('校验 hex') },
       { key: 'flash', label: t('烧录') },
+      { key: 'serial', label: t('串口采集') },
+      { key: 'verify', label: t('回读校验') },
+      { key: 'simulate', label: t('Proteus 仿真') },
     ]
     const stageRows = new Map()
     for (const def of stageDefs) {
@@ -4854,6 +5382,7 @@ async function devPipeline(dryRun) {
         dryRun: Boolean(dryRun),
         skipBuild: Boolean($('dev-pipeline-skip-build')?.checked),
       }),
+      signal: controller.signal,
     })
     const contentType = String(response.headers.get('content-type') ?? '').toLowerCase()
     if (!contentType.includes('text/event-stream')) {
@@ -4879,11 +5408,1368 @@ async function devPipeline(dryRun) {
     await consumePipelineStream(response, onEvent)
     renderPipelineResult(result)
   } catch (error) {
-    appendDevLine(id, t('流水线失败: {error}', { error: error.message }), 'dev-error')
+    if (error?.name === 'AbortError') {
+      appendDevLine(id, t('流水线已中止'), 'dev-warn')
+    } else {
+      appendDevLine(id, t('流水线失败: {error}', { error: error.message }), 'dev-error')
+    }
   } finally {
+    if (pipelineAbortController === controller) pipelineAbortController = null
     if (dryButton) dryButton.disabled = false
     if (runButton) runButton.disabled = false
+    if (abortButton) abortButton.disabled = true
   }
+}
+
+/* ---------- Discovery index subscriptions & catalog ---------- */
+
+let discoveryIndexesDraft = []
+
+function renderDiscoveryIndexes() {
+  const host = $('discovery-indexes')
+  if (!host) return
+  host.textContent = ''
+  if (!discoveryIndexesDraft.length) {
+    const empty = document.createElement('div')
+    empty.className = 'dim'
+    empty.textContent = t('还没有订阅索引源（支持静态 JSON 索引 URL）')
+    host.appendChild(empty)
+    return
+  }
+  discoveryIndexesDraft.forEach((entry, index) => {
+    const row = document.createElement('div')
+    row.className = 'discovery-row'
+    const cb = document.createElement('input')
+    cb.type = 'checkbox'
+    cb.checked = entry.enabled !== false
+    cb.title = t('启用或停用该索引')
+    cb.onchange = async () => {
+      const next = discoveryIndexesDraft.map((item, idx) => (idx === index ? { ...item, enabled: cb.checked } : item))
+      await persistDiscoveryIndexes(next)
+    }
+    const label = document.createElement('span')
+    label.textContent = entry.name || t('未命名索引')
+    const urlSpan = document.createElement('span')
+    urlSpan.className = 'discovery-row-url'
+    urlSpan.textContent = entry.url
+    urlSpan.title = entry.url
+    const remove = document.createElement('button')
+    remove.type = 'button'
+    remove.className = 'tiny ghost'
+    remove.textContent = t('移除')
+    remove.onclick = async () => {
+      const next = discoveryIndexesDraft.filter((_, idx) => idx !== index)
+      await persistDiscoveryIndexes(next)
+    }
+    row.append(cb, label, urlSpan, remove)
+    host.appendChild(row)
+  })
+}
+
+async function persistDiscoveryIndexes(nextIndexes) {
+  const status = $('discovery-status')
+  const saved = await post('/api/settings', { discovery: { indexes: nextIndexes } }).catch((err) => ({ ok: false, error: err.message }))
+  if (saved.error) {
+    if (status) status.textContent = saved.error
+    renderDiscoveryIndexes()
+    return false
+  }
+  discoveryIndexesDraft = Array.isArray(saved.discovery?.indexes) ? saved.discovery.indexes : nextIndexes
+  state.settings.discovery = { indexes: discoveryIndexesDraft }
+  renderDiscoveryIndexes()
+  if (status) status.textContent = t('索引列表已更新')
+  return true
+}
+
+async function addDiscoveryIndex() {
+  const name = $('discovery-index-name')?.value?.trim() ?? ''
+  const url = $('discovery-index-url')?.value?.trim() ?? ''
+  const status = $('discovery-status')
+  if (!url) {
+    if (status) status.textContent = t('请先输入索引 URL')
+    return
+  }
+  const ok = await persistDiscoveryIndexes([...discoveryIndexesDraft, { name, url, enabled: true }])
+  if (ok) {
+    if ($('discovery-index-name')) $('discovery-index-name').value = ''
+    if ($('discovery-index-url')) $('discovery-index-url').value = ''
+  }
+}
+
+async function installDiscoveryCatalogItem(item, button) {
+  const status = $('discovery-status')
+  const scope = $('discovery-scope')?.value === 'project' ? 'project' : 'user'
+  if (button) button.disabled = true
+  if (status) status.textContent = t('正在安装 {name}…', { name: item.name || item.id })
+  try {
+    const res = await post('/api/discovery/install', {
+      item,
+      scope,
+      project: state.settings.project,
+    })
+    if (!res.ok) {
+      if (status) status.textContent = t('安装失败: {error}', { error: res.error || t('未知错误') })
+      return
+    }
+    if (status) status.textContent = t('已安装 {name}（{kind}）', { name: res.name || item.name, kind: res.kind || item.kind })
+    if (item.kind === 'skill') {
+      await loadSkills()
+      await refreshSkillsAdmin()
+    } else if (item.kind === 'device') {
+      deviceLibrary = null
+    }
+  } catch (error) {
+    if (status) status.textContent = t('安装失败: {error}', { error: error.message })
+  } finally {
+    if (button) button.disabled = false
+  }
+}
+
+async function browseDiscoveryCatalog() {
+  const status = $('discovery-status')
+  const host = $('discovery-catalog')
+  if (!host) return
+  if (status) status.textContent = t('正在读取发现目录…')
+  host.textContent = ''
+  try {
+    const data = await api('/api/discovery/catalog')
+    if (!data.ok) {
+      if (status) status.textContent = t('读取失败: {error}', { error: data.error || t('未知错误') })
+      return
+    }
+    const items = data.items ?? []
+    const errCount = (data.errors ?? []).length
+    if (status) {
+      status.textContent = errCount
+        ? t('共 {count} 项可用（{errors} 个索引失败）', { count: items.length, errors: errCount })
+        : t('共 {count} 项可用', { count: items.length })
+    }
+    if (!items.length) {
+      const empty = document.createElement('div')
+      empty.className = 'dim'
+      empty.textContent = t('目录为空（请先添加并启用至少一个静态 JSON 索引 URL）')
+      host.appendChild(empty)
+      return
+    }
+    for (const item of items) {
+      const card = document.createElement('div')
+      card.className = 'discovery-card'
+      const info = document.createElement('div')
+      info.className = 'discovery-card-info'
+      const title = document.createElement('div')
+      title.className = 'discovery-card-title'
+      title.textContent = `${item.name}${item.version ? ` v${item.version}` : ''} [${item.kind}]`
+      const meta = document.createElement('div')
+      meta.className = 'discovery-card-meta'
+      meta.textContent = [item.description, item.indexName || item.indexUrl].filter(Boolean).join(' · ')
+      info.append(title, meta)
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'tiny primary'
+      btn.textContent = t('安装')
+      btn.onclick = () => installDiscoveryCatalogItem(item, btn)
+      card.append(info, btn)
+      host.appendChild(card)
+    }
+  } catch (error) {
+    if (status) status.textContent = t('读取失败: {error}', { error: error.message })
+  }
+}
+
+/* ---------- Auto-updater settings UI ---------- */
+
+function readUpdaterForm() {
+  return {
+    enabled: $('updater-enabled')?.checked === true,
+    autoDownload: $('updater-autodownload')?.checked === true,
+    channel: $('updater-channel')?.value?.trim() || 'latest',
+    feedUrl: $('updater-feed-url')?.value?.trim() ?? '',
+  }
+}
+
+function renderUpdaterStatus(data) {
+  const label = $('updater-status-label')
+  if (!label) return
+  if (!data) {
+    label.textContent = `${t('状态')}: ${t('未检查')}`
+    return
+  }
+  const statusMap = {
+    idle: t('空闲'),
+    checking: t('检查中…'),
+    available: t('发现新版本 {version}', { version: data.latestVersion || '' }),
+    'not-available': t('已是最新版本'),
+    downloading: t('下载中…'),
+    downloaded: t('已下载，重启后安装'),
+    unavailable: t('当前环境不可用（仅打包桌面版支持）'),
+    error: t('更新检查失败: {error}', { error: data.error || t('未知错误') }),
+  }
+  const text = statusMap[data.status] ?? String(data.status || t('未检查'))
+  label.textContent = `${t('状态')}: ${text}${data.currentVersion ? ` (v${data.currentVersion})` : ''}`
+}
+
+async function saveUpdaterConfig() {
+  const res = await post('/api/updater/config', readUpdaterForm()).catch((err) => ({ ok: false, error: err.message }))
+  if (!res.ok) {
+    $('settings-status').textContent = t('保存失败: {error}', { error: res.error || t('未知错误') })
+    return
+  }
+  state.settings.updater = res.config ?? res.updater
+  renderUpdaterStatus(res.status)
+  $('settings-status').textContent = t('已保存更新配置')
+}
+
+async function checkForUpdates() {
+  const label = $('updater-status-label')
+  if (label) label.textContent = `${t('状态')}: ${t('检查中…')}`
+  const res = await post('/api/updater/check', {}).catch((err) => ({ ok: false, status: 'error', error: err.message }))
+  renderUpdaterStatus(res)
+}
+
+/* ---------- UVSOCK debug & simulator modal ---------- */
+
+function openDebugModal() {
+  const modal = $('debug-modal')
+  if (!modal) return
+  modal.classList.remove('hidden')
+  if ($('debug-project') && !$('debug-project').value.trim() && state.settings.project) {
+    $('debug-project').value = state.settings.project
+  }
+  refreshDebugStatus()
+}
+
+function closeDebugModal() {
+  $('debug-modal')?.classList.add('hidden')
+}
+
+function setDebugOutput(value) {
+  const box = $('debug-output')
+  if (!box) return
+  box.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2)
+}
+
+function renderDebugBreakpoints(list) {
+  const host = $('debug-bp-list')
+  if (!host) return
+  host.textContent = ''
+  const items = Array.isArray(list) ? list : []
+  if (!items.length) {
+    const empty = document.createElement('div')
+    empty.className = 'dim'
+    empty.textContent = t('当前无活动断点')
+    host.appendChild(empty)
+    return
+  }
+  for (const bp of items) {
+    const row = document.createElement('div')
+    row.className = 'debug-bp-item'
+    const text = document.createElement('span')
+    text.textContent = `#${bp.tickMark ?? '?'} · ${bp.expression || ''}${bp.address ? ` (${bp.address})` : ''}`
+    const spacer = document.createElement('span')
+    spacer.className = 'spacer'
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'tiny ghost'
+    btn.textContent = t('清除')
+    btn.onclick = () => debugClearBreakpoint(bp.tickMark)
+    row.append(text, spacer, btn)
+    host.appendChild(row)
+  }
+}
+
+async function refreshDebugStatus() {
+  const badge = $('debug-status-badge')
+  const msg = $('debug-friendly-msg')
+  const execEl = $('debug-exec-state')
+  const data = await api('/api/debug/status').catch((err) => ({ ok: false, available: false, connected: false, friendlyMessage: err.message }))
+  const wasConnected = state.debugConnected
+  state.debugConnected = Boolean(data.connected)
+  if (!state.debugConnected && wasConnected) {
+    clearDebuggerTickMarksPreserveLocal()
+  }
+  if (state.debugConnected && Array.isArray(data.breakpoints)) {
+    syncRemoteBreakpointsIntoLocal(data.breakpoints)
+  }
+  if (badge) {
+    badge.classList.remove('ok', 'bad', 'dim')
+    if (data.connected) {
+      badge.classList.add('ok')
+      badge.textContent = `${t('状态')}: ${t('已连接')} (${data.snapshot?.mode || 'attach'})`
+    } else if (data.available) {
+      badge.classList.add('dim')
+      badge.textContent = `${t('状态')}: ${t('未连接')}`
+    } else {
+      badge.classList.add('bad')
+      badge.textContent = `${t('状态')}: ${t('桥接不可用')}`
+    }
+  }
+  if (msg) msg.textContent = data.friendlyMessage || ''
+  if (execEl) {
+    execEl.textContent = data.execution ? JSON.stringify(data.execution) : ''
+  }
+  renderDebugBreakpoints(data.breakpoints ?? [])
+  return data
+}
+
+async function debugConnect() {
+  const mode = $('debug-mode')?.value || 'attach'
+  const port = Number($('debug-port')?.value) || 4823
+  const projectFile = $('debug-project')?.value?.trim() ?? ''
+  const data = await post('/api/debug/connect', { mode, port, projectFile }).catch((err) => ({ ok: false, error: err.message }))
+  setDebugOutput(data.ok ? data : (data.error || data))
+  if (data.ok) {
+    state.debugConnected = true
+    await syncPendingBreakpointsToDebugger()
+  }
+  await refreshDebugStatus()
+}
+
+async function debugDisconnect() {
+  const data = await post('/api/debug/disconnect', {}).catch((err) => ({ ok: false, error: err.message }))
+  setDebugOutput(data.ok ? data : (data.error || data))
+  state.debugConnected = false
+  clearDebuggerTickMarksPreserveLocal()
+  await refreshDebugStatus()
+}
+
+async function debugEnter() {
+  const data = await post('/api/debug/enter', {}).catch((err) => ({ ok: false, error: err.message }))
+  setDebugOutput(data.ok ? data : (data.error || data))
+  if (data.ok) {
+    state.debugConnected = true
+    await syncPendingBreakpointsToDebugger()
+    const pcData = await api(`/api/debug/pc?project=${encodeURIComponent(state.settings.project ?? '')}`).catch(() => null)
+    if (pcData?.location) await updateDebugPcHighlight({ ...pcData.location, pcHex: pcData.pcHex })
+  }
+  await refreshDebugStatus()
+}
+
+async function debugExit() {
+  const data = await post('/api/debug/exit', {}).catch((err) => ({ ok: false, error: err.message }))
+  setDebugOutput(data.ok ? data : (data.error || data))
+  state.debugConnected = false
+  clearDebuggerTickMarksPreserveLocal()
+  await refreshDebugStatus()
+}
+
+async function debugControl(action) {
+  const data = await post('/api/debug/control', { action, project: state.settings.project }).catch((err) => ({ ok: false, error: err.message }))
+  setDebugOutput(data.ok ? data : (data.error || data))
+  const execState = data.execution_state ?? data.result?.execution_state
+  if (action === 'run' || execState === 'running') {
+    await updateDebugPcHighlight(null)
+  } else if (data.pcLocation) {
+    await updateDebugPcHighlight({ ...data.pcLocation, pcHex: data.pcHex || '' })
+  } else if (action === 'stop' || action === 'reset' || action === 'stepInstruction' || action === 'stepOver') {
+    const pcData = await api(`/api/debug/pc?project=${encodeURIComponent(state.settings.project ?? '')}`).catch(() => null)
+    if (pcData?.location) await updateDebugPcHighlight({ ...pcData.location, pcHex: pcData.pcHex || '' })
+  }
+  await refreshDebugStatus()
+}
+
+async function debugSetBreakpoint() {
+  const expression = $('debug-bp-expr')?.value?.trim() ?? ''
+  if (!expression) {
+    setDebugOutput(t('请输入断点表达式'))
+    return
+  }
+  const parsed = parseBreakpointExprLocation(expression)
+  const payload = { expression }
+  if (parsed?.file) payload.file = parsed.file
+  if (parsed?.line) payload.line = parsed.line
+  const data = await post('/api/debug/breakpoint/set', payload).catch((err) => ({ ok: false, error: err.message }))
+  if (data.ok && $('debug-bp-expr')) $('debug-bp-expr').value = ''
+  setDebugOutput(data.ok ? data : (data.error || data))
+  if (data.ok) syncRemoteBreakpointsIntoLocal(data.breakpoints ?? [])
+  renderDebugBreakpoints(data.breakpoints ?? [])
+}
+
+async function debugClearBreakpoint(tickMark) {
+  const data = await post('/api/debug/breakpoint/clear', { tickMark }).catch((err) => ({ ok: false, error: err.message }))
+  setDebugOutput(data.ok ? data : (data.error || data))
+  if (data.ok) removeLocalBreakpointByTickMark(tickMark)
+  if (data.breakpoints) renderDebugBreakpoints(data.breakpoints)
+  else await refreshDebugStatus()
+}
+
+function parseHexByteList(text) {
+  const tokens = String(text ?? '').trim().split(/[\s,]+/).filter(Boolean)
+  if (!tokens.length) throw new Error(t('请输入至少一个字节（如 12 34 AB）'))
+  return tokens.map((tok) => {
+    const cleaned = tok.replace(/^0x/i, '')
+    if (!/^[0-9a-fA-F]{1,2}$/.test(cleaned)) {
+      throw new Error(t('无效字节: {token}', { token: tok }))
+    }
+    return Number.parseInt(cleaned, 16)
+  })
+}
+
+async function debugRead() {
+  const kind = $('debug-rw-kind')?.value || 'registers'
+  const target = $('debug-rw-target')?.value?.trim() ?? ''
+  const length = Number($('debug-rw-length')?.value) || 16
+  let payload = { kind }
+  if (kind === 'register') payload = { kind, register: target }
+  else if (kind === 'memory') payload = { kind, address: target, length }
+  else if (kind === 'variable') payload = { kind, variable: target }
+  else if (kind === 'expression') payload = { kind, expression: target }
+  const data = await post('/api/debug/read', payload).catch((err) => ({ ok: false, error: err.message }))
+  setDebugOutput(data.ok ? data : (data.error || data))
+}
+
+async function debugWrite() {
+  const kind = $('debug-rw-kind')?.value || 'register'
+  const target = $('debug-rw-target')?.value?.trim() ?? ''
+  const rawVal = $('debug-rw-value')?.value?.trim() ?? ''
+  if (kind === 'registers' || kind === 'expression') {
+    setDebugOutput(t('当前检查类型只支持读取'))
+    return
+  }
+  try {
+    let payload
+    if (kind === 'register') {
+      payload = { kind, register: target, value: rawVal }
+    } else if (kind === 'memory') {
+      payload = { kind, address: target, bytes: parseHexByteList(rawVal) }
+    } else {
+      const hasByteSeq = /[\s,]/.test(rawVal)
+      payload = hasByteSeq
+        ? { kind, variable: target, bytes: parseHexByteList(rawVal) }
+        : { kind, variable: target, value: Number(rawVal) }
+    }
+    const data = await post('/api/debug/write', payload)
+    setDebugOutput(data.ok ? data : (data.error || data))
+  } catch (error) {
+    setDebugOutput(error.message)
+  }
+}
+
+/* ---------- R2: Project-wide search & replace (Ctrl+Shift+F) ---------- */
+
+function openSearchModal() {
+  const modal = $('search-modal')
+  if (!modal) return
+  modal.classList.remove('hidden')
+  const input = $('search-query')
+  if (state.editor && input) {
+    const sel = state.editor.getSelection?.()
+    const model = state.editor.getModel?.()
+    const selectedText = sel && model ? model.getValueInRange(sel) : ''
+    if (selectedText && !selectedText.includes('\n')) input.value = selectedText
+  }
+  if (input) {
+    input.focus()
+    input.select()
+  }
+}
+
+function closeSearchModal() {
+  $('search-modal')?.classList.add('hidden')
+}
+
+function renderSearchResults(data) {
+  const host = $('search-results')
+  const summary = $('search-summary')
+  if (!host) return
+  host.textContent = ''
+  const results = Array.isArray(data?.results) ? data.results : []
+  state.lastSearchResults = results
+  if (summary) {
+    summary.textContent = t('共 {files} 个文件 · {matches} 处匹配{truncated}', {
+      files: data?.matchedFiles ?? results.length,
+      matches: data?.totalMatches ?? 0,
+      truncated: data?.truncated ? t('（已截断）') : '',
+    })
+  }
+  if (!results.length) {
+    const empty = document.createElement('div')
+    empty.className = 'dim'
+    empty.textContent = t('未找到匹配结果')
+    host.appendChild(empty)
+    return
+  }
+  for (const group of results) {
+    const box = document.createElement('div')
+    box.className = 'search-file-group'
+    const head = document.createElement('div')
+    head.className = 'search-file-head'
+    const pathEl = document.createElement('span')
+    pathEl.className = 'search-file-path'
+    pathEl.textContent = group.relativePath || group.path
+    pathEl.title = group.path
+    const countEl = document.createElement('span')
+    countEl.className = 'search-file-count'
+    countEl.textContent = String(group.matches?.length ?? 0)
+    const replaceBtn = document.createElement('button')
+    replaceBtn.type = 'button'
+    replaceBtn.className = 'tiny search-file-replace'
+    replaceBtn.textContent = t('替换此文件')
+    replaceBtn.onclick = () => replaceProjectMatches([group.path])
+    head.append(pathEl, countEl, replaceBtn)
+    box.appendChild(head)
+
+    for (const match of group.matches ?? []) {
+      const row = document.createElement('div')
+      row.className = 'search-match-item'
+      const loc = document.createElement('span')
+      loc.className = 'search-match-loc'
+      loc.textContent = `L${match.line}:${match.column}`
+      const txt = document.createElement('span')
+      txt.className = 'search-match-text'
+      txt.textContent = String(match.lineText ?? '').trim()
+      row.append(loc, txt)
+      row.onclick = () => openSearchMatch(group.path, match.line, match.column)
+      box.appendChild(row)
+    }
+    host.appendChild(box)
+  }
+}
+
+async function openSearchMatch(filePath, line, column = 1) {
+  closeSearchModal()
+  const opened = await openFileByPath(filePath)
+  if (opened && state.editor) {
+    state.editor.revealLineInCenter?.(line)
+    state.editor.setPosition?.({ lineNumber: line, column: column || 1 })
+    state.editor.focus?.()
+  }
+}
+
+async function runProjectSearch() {
+  const query = $('search-query')?.value ?? ''
+  const summary = $('search-summary')
+  const host = $('search-results')
+  if (!query) {
+    if (summary) summary.textContent = t('请输入搜索关键字')
+    return null
+  }
+  if (summary) summary.textContent = t('搜索中…')
+  if (host) host.textContent = ''
+  const data = await post('/api/search', {
+    project: state.settings.project,
+    query,
+    isRegex: $('search-regex')?.checked === true,
+    caseSensitive: $('search-case')?.checked === true,
+    wholeWord: $('search-whole')?.checked === true,
+  }).catch((error) => ({ ok: false, error: error.message }))
+  if (!data?.ok) {
+    if (summary) summary.textContent = t('搜索失败: {error}', { error: data?.error || t('未知错误') })
+    return data
+  }
+  renderSearchResults(data)
+  return data
+}
+
+async function replaceProjectMatches(files = undefined) {
+  const query = $('search-query')?.value ?? ''
+  const replaceText = $('search-replace')?.value ?? ''
+  const summary = $('search-summary')
+  if (!query) {
+    if (summary) summary.textContent = t('请输入搜索关键字')
+    return null
+  }
+  const targetKeys = Array.isArray(files)
+    ? new Set(files.map(normPathKey))
+    : new Set((state.lastSearchResults ?? []).map((entry) => normPathKey(entry.path)))
+  const dirtyTabs = (state.tabs ?? []).filter((tab) => {
+    if (!tab.dirty) return false
+    if (targetKeys.size === 0) return true
+    return targetKeys.has(normPathKey(tab.path))
+  })
+  if (dirtyTabs.length > 0) {
+    const names = dirtyTabs.map((tab) => tab.name).join(', ')
+    if (!confirm(t('以下文件有未保存修改，替换将覆盖磁盘内容：\n{files}\n\n确定继续替换吗？', { files: names }))) {
+      return null
+    }
+  }
+  if (summary) summary.textContent = t('替换中…')
+  const data = await post('/api/search/replace', {
+    project: state.settings.project,
+    query,
+    replaceText,
+    isRegex: $('search-regex')?.checked === true,
+    caseSensitive: $('search-case')?.checked === true,
+    wholeWord: $('search-whole')?.checked === true,
+    ...(Array.isArray(files) ? { files } : {}),
+  }).catch((error) => ({ ok: false, error: error.message }))
+  if (!data?.ok) {
+    if (summary) summary.textContent = t('替换失败: {error}', { error: data?.error || t('未知错误') })
+    return data
+  }
+  for (const changed of data.files ?? []) {
+    if (findTab(changed.path)) {
+      await openFileByPath(changed.path, { forceReload: true })
+    }
+  }
+  if (state.settings.project) await loadProject(state.settings.project, { keepFile: true })
+  await runProjectSearch()
+  if (summary) {
+    summary.textContent = t('已替换 {files} 个文件，共 {count} 处', {
+      files: data.filesChanged ?? 0,
+      count: data.totalReplacements ?? 0,
+    })
+  }
+  return data
+}
+
+/* ---------- R3: File tree context menu ---------- */
+
+function closeTreeContextMenu() {
+  const menu = $('tree-context-menu')
+  if (menu) {
+    menu.classList.add('hidden')
+    menu.textContent = ''
+  }
+}
+
+function collectProjectGroups() {
+  const groups = []
+  const visit = (node) => {
+    if (!node) return
+    if (node.kind === 'group') groups.push(node.groupName || node.label)
+    for (const child of node.children ?? []) visit(child)
+  }
+  visit(state.tree)
+  return [...new Set(groups.filter(Boolean))]
+}
+
+function openTreeContextMenu(node, clientX, clientY) {
+  const menu = $('tree-context-menu')
+  if (!menu || !node?.path) return
+  menu.textContent = ''
+  const addItem = (label, onClick, { danger = false } = {}) => {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = `tree-context-item${danger ? ' danger' : ''}`
+    btn.setAttribute('role', 'menuitem')
+    btn.textContent = label
+    btn.onclick = (event) => {
+      event.stopPropagation()
+      closeTreeContextMenu()
+      onClick()
+    }
+    menu.appendChild(btn)
+  }
+  const addSep = () => {
+    const sep = document.createElement('div')
+    sep.className = 'tree-context-sep'
+    menu.appendChild(sep)
+  }
+
+  if (node.kind === 'file') {
+    addItem(t('重命名文件…'), () => treeRenameFile(node))
+    addItem(t('从 Group 移除'), () => treeRemoveFromGroup(node))
+    addSep()
+    addItem(t('删除文件…'), () => treeDeleteFile(node), { danger: true })
+  } else if (node.kind === 'orphan') {
+    addItem(t('加入工程 Group…'), () => treeAddToGroup(node))
+    addItem(t('重命名文件…'), () => treeRenameFile(node))
+    addSep()
+    addItem(t('删除文件…'), () => treeDeleteFile(node), { danger: true })
+  } else {
+    return
+  }
+
+  menu.classList.remove('hidden')
+  const rect = menu.getBoundingClientRect()
+  const vw = window.innerWidth || 1024
+  const vh = window.innerHeight || 768
+  const left = Math.max(8, Math.min(clientX, vw - (rect.width || 180) - 8))
+  const top = Math.max(8, Math.min(clientY, vh - (rect.height || 140) - 8))
+  menu.style.left = `${Math.round(left)}px`
+  menu.style.top = `${Math.round(top)}px`
+}
+
+async function treeRenameFile(node) {
+  const newName = await askText({
+    title: t('重命名文件'),
+    label: t('新文件名'),
+    value: node.label || baseName(node.path),
+    hint: t('可输入新文件名或工程内相对路径'),
+  })
+  if (!newName) return
+  const res = await post('/api/project/file/rename', {
+    project: state.settings.project,
+    path: node.path,
+    newName,
+  }).catch((error) => ({ ok: false, error: error.message }))
+  if (!res?.ok || res.error) {
+    appendMessage('err', t('重命名失败'), res?.error || t('未知错误'))
+    return
+  }
+  const oldPath = res.oldPath || node.path
+  const newPath = res.newPath
+  if (state.diffTarget && normPathKey(state.diffTarget) === normPathKey(oldPath)) closeDiff()
+  const tab = findTab(oldPath)
+  if (tab && newPath) {
+    tab.path = newPath
+    tab.name = baseName(newPath)
+    if (normPathKey(state.activeTabPath) === normPathKey(oldPath)) {
+      state.activeTabPath = newPath
+      if (state.current) state.current = { ...state.current, name: tab.name, path: newPath }
+    }
+    saveProjectTabs()
+  }
+  if (newPath) migrateFileBreakpoints(oldPath, newPath)
+  await loadProject(state.settings.project, { keepFile: true })
+  renderFileChip()
+  renderEditorDebugDecorations()
+  appendMessage('ai', t('重命名文件'), t('已重命名: {oldName} → {newName}', { oldName: baseName(oldPath), newName: baseName(newPath || newName) }))
+}
+
+async function treeDeleteFile(node) {
+  if (!confirm(t('确定删除文件吗？（删除前会自动备份到 .backups）\n\n{path}', { path: node.path }))) return
+  const res = await post('/api/project/file/delete', {
+    project: state.settings.project,
+    path: node.path,
+    removeFromProject: true,
+  }).catch((error) => ({ ok: false, error: error.message }))
+  if (!res?.ok || res.error) {
+    appendMessage('err', t('删除失败'), res?.error || t('未知错误'))
+    return
+  }
+  if (state.diffTarget && normPathKey(state.diffTarget) === normPathKey(node.path)) closeDiff()
+  if (findTab(node.path)) closeTab(node.path, { force: true })
+  removeFileBreakpoints(node.path)
+  await loadProject(state.settings.project, { keepFile: true })
+  renderEditorDebugDecorations()
+  appendMessage('ai', t('删除文件…'), t('已删除文件: {path}', { path: node.path }))
+}
+
+async function treeAddToGroup(node) {
+  const groups = collectProjectGroups()
+  let groupName = groups[0] || ''
+  if (groups.length > 1) {
+    const picked = await askText({
+      title: t('加入工程 Group'),
+      label: t('Group 名称'),
+      value: groups[0],
+      hint: t('可选 Group: {groups}', { groups: groups.join(', ') }),
+    })
+    if (!picked) return
+    groupName = picked
+  }
+  const res = await post('/api/project/group/add-file', {
+    project: state.settings.project,
+    path: node.path,
+    groupName,
+  }).catch((error) => ({ ok: false, error: error.message }))
+  if (!res?.ok || res.error) {
+    appendMessage('err', t('加入工程失败: {error}', { error: res?.error || t('未知错误') }), node.path)
+    return
+  }
+  await loadProject(state.settings.project, { keepFile: true })
+  appendMessage('ai', t('已加入工程'), `${node.path}${res.groupName ? ` (${res.groupName})` : ''}`)
+}
+
+async function treeRemoveFromGroup(node) {
+  if (!confirm(t('确定将该文件从 Group 中移除吗？（磁盘文件不会被删除）\n\n{path}', { path: node.path }))) return
+  const res = await post('/api/project/group/remove-file', {
+    project: state.settings.project,
+    path: node.path,
+    groupName: node.groupName || '',
+  }).catch((error) => ({ ok: false, error: error.message }))
+  if (!res?.ok || res.error) {
+    appendMessage('err', t('从 Group 移除失败'), res?.error || t('未知错误'))
+    return
+  }
+  await loadProject(state.settings.project, { keepFile: true })
+  appendMessage('ai', t('从 Group 移除'), t('已从 Group 移除: {path}', { path: node.path }))
+}
+
+/* ---------- R4: Gutter breakpoints & step PC highlight ---------- */
+
+const BP_STORE_KEY = 'fixpoint.breakpoints.v1'
+
+function loadBreakpoints() {
+  state.breakpoints = new Map()
+  try {
+    const raw = localStorage.getItem(BP_STORE_KEY)
+    const parsed = raw ? JSON.parse(raw) : {}
+    if (!parsed || typeof parsed !== 'object') return
+    for (const [key, list] of Object.entries(parsed)) {
+      if (!Array.isArray(list)) continue
+      const fileMap = new Map()
+      for (const bp of list) {
+        const line = Number(bp?.line)
+        if (!Number.isInteger(line) || line <= 0) continue
+        fileMap.set(line, {
+          path: String(bp.path || key),
+          line,
+          tickMark: null,
+          expression: String(bp.expression || `${baseName(bp.path || key)}\\${line}`),
+        })
+      }
+      if (fileMap.size > 0) state.breakpoints.set(key, fileMap)
+    }
+  } catch {
+    state.breakpoints = new Map()
+  }
+}
+
+function saveBreakpoints() {
+  try {
+    const out = {}
+    for (const [key, fileMap] of state.breakpoints.entries()) {
+      const items = [...fileMap.values()].map((bp) => ({
+        path: bp.path,
+        line: bp.line,
+        expression: bp.expression || `${baseName(bp.path)}\\${bp.line}`,
+      }))
+      if (items.length > 0) out[key] = items
+    }
+    localStorage.setItem(BP_STORE_KEY, JSON.stringify(out))
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function migrateFileBreakpoints(oldPath, newPath) {
+  const oldKey = normPathKey(oldPath)
+  const newKey = normPathKey(newPath)
+  const existing = state.breakpoints.get(oldKey)
+  if (!existing) return
+  state.breakpoints.delete(oldKey)
+  const targetMap = state.breakpoints.get(newKey) ?? new Map()
+  for (const [line, bp] of existing.entries()) {
+    targetMap.set(line, {
+      ...bp,
+      path: newPath,
+      expression: `${baseName(newPath)}\\${line}`,
+    })
+  }
+  state.breakpoints.set(newKey, targetMap)
+  saveBreakpoints()
+}
+
+function removeFileBreakpoints(filePath) {
+  const key = normPathKey(filePath)
+  if (state.breakpoints.delete(key)) {
+    saveBreakpoints()
+  }
+}
+
+function parseBreakpointExprLocation(expression) {
+  const match = /^(.+?)[\\#:](\d+)$/.exec(String(expression ?? '').trim())
+  if (!match) return null
+  const filePart = match[1].trim()
+  const line = Number(match[2])
+  if (!filePart || !Number.isInteger(line) || line <= 0) return null
+  const matchedTab = (state.tabs ?? []).find((tab) => normPathKey(tab.path) === normPathKey(filePart) || tab.name.toLowerCase() === baseName(filePart).toLowerCase())
+  if (matchedTab) return { file: matchedTab.path, line }
+  const declared = (state.info?.declaredSources ?? []).find((src) => normPathKey(src.path) === normPathKey(filePart) || baseName(src.name).toLowerCase() === baseName(filePart).toLowerCase())
+  if (declared) return { file: declared.path || absPath(declared.name), line }
+  return { file: filePart, line }
+}
+
+function syncRemoteBreakpointsIntoLocal(breakpoints) {
+  if (!Array.isArray(breakpoints)) return
+  for (const bp of breakpoints) {
+    const file = bp?.file || parseBreakpointExprLocation(bp?.expression)?.file
+    const line = Number(bp?.line ?? parseBreakpointExprLocation(bp?.expression)?.line)
+    if (!file || !Number.isInteger(line) || line <= 0) continue
+    const fullPath = /^[a-zA-Z]:[\\/]|^\\\\|^\//.test(file) ? file : absPath(file)
+    const key = normPathKey(fullPath)
+    let fileMap = state.breakpoints.get(key)
+    if (!fileMap) {
+      fileMap = new Map()
+      state.breakpoints.set(key, fileMap)
+    }
+    const existing = fileMap.get(line) ?? { path: fullPath, line, expression: bp.expression || `${baseName(fullPath)}\\${line}` }
+    existing.tickMark = bp.tickMark ?? existing.tickMark ?? null
+    if (bp.address) existing.address = bp.address
+    fileMap.set(line, existing)
+  }
+  saveBreakpoints()
+  renderEditorDebugDecorations()
+}
+
+function removeLocalBreakpointByTickMark(tickMark) {
+  if (tickMark == null) return
+  let changed = false
+  for (const [key, fileMap] of state.breakpoints.entries()) {
+    for (const [line, bp] of fileMap.entries()) {
+      if (bp.tickMark === tickMark) {
+        fileMap.delete(line)
+        changed = true
+      }
+    }
+    if (fileMap.size === 0) state.breakpoints.delete(key)
+  }
+  if (changed) {
+    saveBreakpoints()
+    renderEditorDebugDecorations()
+  }
+}
+
+function clearDebuggerTickMarksPreserveLocal() {
+  for (const fileMap of state.breakpoints.values()) {
+    for (const bp of fileMap.values()) {
+      bp.tickMark = null
+    }
+  }
+  state.debugPc = null
+  renderEditorDebugDecorations()
+}
+
+async function syncPendingBreakpointsToDebugger() {
+  let latestList = null
+  for (const fileMap of state.breakpoints.values()) {
+    for (const bp of fileMap.values()) {
+      if (bp.tickMark != null) continue
+      const data = await post('/api/debug/breakpoint/set', {
+        file: bp.path,
+        line: bp.line,
+        expression: bp.expression || `${baseName(bp.path)}\\${bp.line}`,
+      }).catch(() => null)
+      if (data?.ok) {
+        if (data.result?.tickMark != null) bp.tickMark = data.result.tickMark
+        if (data.result?.address) bp.address = data.result.address
+        if (Array.isArray(data.breakpoints)) {
+          latestList = data.breakpoints
+          const matched = data.breakpoints.find((item) =>
+            (item.file && normPathKey(item.file) === normPathKey(bp.path) && Number(item.line) === bp.line) ||
+            item.expression === (bp.expression || `${baseName(bp.path)}\\${bp.line}`),
+          )
+          if (matched?.tickMark != null) bp.tickMark = matched.tickMark
+        }
+      }
+    }
+  }
+  saveBreakpoints()
+  renderEditorDebugDecorations()
+  if (latestList) renderDebugBreakpoints(latestList)
+}
+
+function handleEditorMouseDown(event) {
+  if (!event?.event?.leftButton) return
+  const line = event?.target?.position?.lineNumber
+  if (!Number.isInteger(line) || line <= 0) return
+  if (!state.current?.path) return
+  const mt = state.monaco?.editor?.MouseTargetType
+  const type = event.target.type
+  const isGutter = mt
+    ? (type === mt.GUTTER_GLYPH_MARGIN || type === mt.GUTTER_LINE_NUMBERS)
+    : (type === 2 || type === 3)
+  if (!isGutter) return
+  toggleGutterBreakpoint(state.current.path, line)
+}
+
+async function toggleGutterBreakpoint(filePath, lineNumber) {
+  const key = normPathKey(filePath)
+  let fileMap = state.breakpoints.get(key)
+  if (!fileMap) {
+    fileMap = new Map()
+    state.breakpoints.set(key, fileMap)
+  }
+  if (fileMap.has(lineNumber)) {
+    const existing = fileMap.get(lineNumber)
+    fileMap.delete(lineNumber)
+    if (fileMap.size === 0) state.breakpoints.delete(key)
+    saveBreakpoints()
+    renderEditorDebugDecorations()
+    if (state.debugConnected && existing?.tickMark != null) {
+      const data = await post('/api/debug/breakpoint/clear', { tickMark: existing.tickMark }).catch(() => null)
+      if (data?.breakpoints) renderDebugBreakpoints(data.breakpoints)
+    }
+    return false
+  }
+  const expression = `${baseName(filePath)}\\${lineNumber}`
+  const entry = { path: filePath, line: lineNumber, tickMark: null, expression }
+  fileMap.set(lineNumber, entry)
+  saveBreakpoints()
+  renderEditorDebugDecorations()
+  if (state.debugConnected) {
+    const data = await post('/api/debug/breakpoint/set', { file: filePath, line: lineNumber, expression }).catch(() => null)
+    if (data?.ok) {
+      if (data.result?.tickMark != null) entry.tickMark = data.result.tickMark
+      if (data.result?.address) entry.address = data.result.address
+      if (Array.isArray(data.breakpoints)) {
+        const matched = data.breakpoints.find((item) =>
+          (item.file && normPathKey(item.file) === key && Number(item.line) === lineNumber) ||
+          item.expression === expression,
+        )
+        if (matched?.tickMark != null) entry.tickMark = matched.tickMark
+        renderDebugBreakpoints(data.breakpoints)
+      }
+      renderEditorDebugDecorations()
+    }
+  }
+  return true
+}
+
+function renderEditorDebugDecorations() {
+  if (!state.editor || typeof state.editor.deltaDecorations !== 'function') return
+  const makeRange = (line) =>
+    state.monaco?.Range
+      ? new state.monaco.Range(line, 1, line, 1)
+      : { startLineNumber: line, startColumn: 1, endLineNumber: line, endColumn: 1 }
+  const decs = []
+  const currentKey = state.current?.path ? normPathKey(state.current.path) : ''
+  if (currentKey) {
+    const fileMap = state.breakpoints.get(currentKey)
+    if (fileMap) {
+      for (const bp of fileMap.values()) {
+        decs.push({
+          range: makeRange(bp.line),
+          options: {
+            isWholeLine: true,
+            glyphMarginClassName: 'debug-bp-glyph',
+            className: 'debug-bp-line',
+            glyphMarginHoverMessage: {
+              value: bp.tickMark != null
+                ? t('断点 #{tick} · {expr}', { tick: bp.tickMark, expr: bp.expression || '' })
+                : t('断点（待连接）'),
+            },
+          },
+        })
+      }
+    }
+    if (state.debugPc?.file && normPathKey(state.debugPc.file) === currentKey && Number(state.debugPc.line) > 0) {
+      decs.push({
+        range: makeRange(Number(state.debugPc.line)),
+        options: {
+          isWholeLine: true,
+          glyphMarginClassName: 'debug-pc-glyph',
+          className: 'debug-pc-line',
+          glyphMarginHoverMessage: {
+            value: state.debugPc.pcHex ? `PC ${state.debugPc.pcHex}` : 'PC',
+          },
+        },
+      })
+    }
+  }
+  state.debugDecorations = state.editor.deltaDecorations(state.debugDecorations ?? [], decs)
+}
+
+async function updateDebugPcHighlight(pcLocation) {
+  if (!pcLocation?.file || !Number(pcLocation?.line)) {
+    state.debugPc = null
+    renderEditorDebugDecorations()
+    return
+  }
+  const line = Number(pcLocation.line)
+  state.debugPc = { file: pcLocation.file, line, pcHex: pcLocation.pcHex || '' }
+  if (!state.current || normPathKey(state.current.path) !== normPathKey(pcLocation.file)) {
+    await openFileByPath(pcLocation.file)
+  }
+  renderEditorDebugDecorations()
+  if (state.editor) {
+    state.editor.revealLineInCenter?.(line)
+    state.editor.setPosition?.({ lineNumber: line, column: 1 })
+  }
+}
+
+/* ---------- R5: Target Options modal ---------- */
+
+async function openTargetOptions() {
+  const modal = $('target-options-modal')
+  if (!modal) return
+  const project = state.settings.project || ''
+  if (!project) {
+    appendMessage('err', t('工程属性'), t('还没有打开工程'))
+    return
+  }
+  modal.classList.remove('hidden')
+  if ($('to-project')) $('to-project').value = project
+  if ($('to-status')) $('to-status').textContent = t('获取中…')
+  const data = await api(`/api/project/target-options?project=${encodeURIComponent(project)}`).catch((err) => ({ ok: false, error: err.message }))
+  if (!data?.ok) {
+    if ($('to-status')) $('to-status').textContent = t('读取失败: {error}', { error: data?.error || t('未知错误') })
+    return
+  }
+  if ($('to-project')) $('to-project').value = data.project || project
+  if ($('to-device')) $('to-device').value = data.device || ''
+  if ($('to-target-name')) $('to-target-name').value = data.targetName || ''
+  if ($('to-xtal')) $('to-xtal').value = data.xtalMHz != null ? String(data.xtalMHz) : '24'
+  if ($('to-memory-model')) $('to-memory-model').value = data.memoryModel || 'small'
+  if ($('to-optimize')) $('to-optimize').value = String(data.optimizeLevel ?? 8)
+  if ($('to-create-hex')) $('to-create-hex').checked = data.createHexFile !== false
+  if ($('to-compiler-backend')) $('to-compiler-backend').value = data.compilerBackend || 'keil'
+  if ($('to-status')) $('to-status').textContent = ''
+}
+
+function closeTargetOptions() {
+  $('target-options-modal')?.classList.add('hidden')
+}
+
+async function saveTargetOptions() {
+  const project = state.settings.project || ''
+  const statusEl = $('to-status')
+  if (!project) {
+    if (statusEl) statusEl.textContent = t('还没有打开工程')
+    return
+  }
+  const xtalMHz = Number($('to-xtal')?.value?.trim())
+  if (!Number.isFinite(xtalMHz) || xtalMHz <= 0 || xtalMHz > 200) {
+    if (statusEl) statusEl.textContent = t('晶振频率必须是 0 到 200 之间的数字 (MHz)')
+    return
+  }
+  if (statusEl) statusEl.textContent = t('保存中…')
+  const payload = {
+    project,
+    xtalMHz,
+    memoryModel: $('to-memory-model')?.value || 'small',
+    optimizeLevel: Number($('to-optimize')?.value ?? 8),
+    createHexFile: $('to-create-hex')?.checked !== false,
+    compilerBackend: $('to-compiler-backend')?.value || 'keil',
+  }
+  const data = await post('/api/project/target-options', payload).catch((err) => ({ ok: false, error: err.message }))
+  if (!data?.ok) {
+    if (statusEl) statusEl.textContent = t('保存失败: {error}', { error: data?.error || t('未知错误') })
+    return
+  }
+  if (statusEl) statusEl.textContent = t('目标参数已保存') + (data.backup ? ` · ${data.backup}` : '')
+  await loadProject(project, { keepFile: true })
+}
+
+/* ---------- R6: Proteus Virtual Simulation modal ---------- */
+
+function setProteusOutput(value) {
+  const box = $('proteus-output')
+  if (!box) return
+  box.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2)
+}
+
+async function refreshProteusStatus() {
+  const badge = $('proteus-status-badge')
+  const msg = $('proteus-friendly-msg')
+  const data = await api('/api/proteus/status').catch((err) => ({
+    ok: false,
+    available: false,
+    running: false,
+    friendlyMessage: err.message,
+  }))
+  if (badge) {
+    badge.classList.remove('ok', 'bad', 'dim')
+    if (data.available) {
+      badge.classList.add('ok')
+      badge.textContent = `${t('状态')}: ${data.running ? t('Proteus 运行中') : t('Proteus 已就绪')}`
+    } else {
+      badge.classList.add('bad')
+      badge.textContent = `${t('状态')}: ${t('未检测到本地 Proteus')}`
+    }
+  }
+  if (msg) {
+    msg.textContent = data.available
+      ? [data.friendlyMessage, data.pdsPath].filter(Boolean).join(' · ')
+      : [data.friendlyMessage, t('本地未检测到 Proteus（PDS.EXE）或仿真硬件；你仍可离线解析 .pdsprj/.xml 并绑定 .hex 固件，在安装 Proteus 的机器上直接打开仿真。')].filter(Boolean).join('\n')
+  }
+  if ($('proteus-hex-path') && !$('proteus-hex-path').value.trim() && data.hexPath) {
+    $('proteus-hex-path').value = data.hexPath
+  }
+  return data
+}
+
+function openProteusModal() {
+  const modal = $('proteus-modal')
+  if (!modal) return
+  modal.classList.remove('hidden')
+  if ($('proteus-hex-path') && !$('proteus-hex-path').value.trim()) {
+    const hexPath = state.hex?.path || state.info?.hexPath || ''
+    if (hexPath) $('proteus-hex-path').value = hexPath
+  }
+  refreshProteusStatus()
+}
+
+function closeProteusModal() {
+  $('proteus-modal')?.classList.add('hidden')
+}
+
+async function pickProteusFile() {
+  const data = await post('/api/pick-file', {
+    title: t('选择 Proteus 工程文件'),
+    defaultPath: state.info?.projectDir || '',
+    filters: [
+      { name: t('Proteus 文件'), extensions: ['pdsprj', 'xml'] },
+      { name: t('全部文件'), extensions: ['*'] },
+    ],
+  }).catch((err) => ({ ok: false, error: err.message }))
+  if (data?.ok && data.path && $('proteus-pdsprj-path')) {
+    $('proteus-pdsprj-path').value = data.path
+  } else if (data?.error) {
+    setProteusOutput(data.error)
+  }
+}
+
+async function inspectProteusFile() {
+  const filePath = $('proteus-pdsprj-path')?.value?.trim() || ''
+  if (!filePath) {
+    setProteusOutput(t('请先选择或输入 .pdsprj / .xml 文件路径'))
+    return
+  }
+  setProteusOutput(t('解析中…'))
+  const data = await post('/api/proteus/inspect', { filePath }).catch((err) => ({ ok: false, error: err.message }))
+  setProteusOutput(data.ok ? data : (data.error || data))
+}
+
+async function bindProteusHex(dryRun = false) {
+  const filePath = $('proteus-pdsprj-path')?.value?.trim() || ''
+  const hexPath = $('proteus-hex-path')?.value?.trim() || state.hex?.path || state.info?.hexPath || ''
+  if (!filePath) {
+    setProteusOutput(t('请先选择或输入 .pdsprj / .xml 文件路径'))
+    return
+  }
+  setProteusOutput(t('绑定中…'))
+  const data = await post('/api/proteus/bind', { filePath, hexPath, dryRun }).catch((err) => ({ ok: false, error: err.message }))
+  setProteusOutput(data.ok ? data : (data.error || data))
+}
+
+async function launchProteusSim() {
+  const filePath = $('proteus-pdsprj-path')?.value?.trim() || ''
+  setProteusOutput(t('启动中…'))
+  const data = await post('/api/proteus/launch', { filePath }).catch((err) => ({ ok: false, error: err.message }))
+  setProteusOutput(data.ok ? data : (data.friendlyMessage || data.error || data))
+}
+
+async function runProteusSim() {
+  const filePath = $('proteus-pdsprj-path')?.value?.trim() || ''
+  if (!filePath) {
+    setProteusOutput(t('请先选择或输入 .pdsprj / .xml 文件路径'))
+    return
+  }
+  const hexPath = $('proteus-hex-path')?.value?.trim() || state.hex?.path || state.info?.hexPath || ''
+  const rawSeconds = Number($('proteus-seconds')?.value ?? 3)
+  const seconds = Math.max(0, Math.min(300, Number.isFinite(rawSeconds) ? rawSeconds : 3))
+  setProteusOutput(t('仿真中…（隔离实例，不改原工程）'))
+  const data = await post('/api/proteus/run', { filePath, hexPath, seconds, log: seconds > 0 }).catch((err) => ({ ok: false, error: err.message }))
+  setProteusOutput(data)
+}
+
+let serialStreamAbort = null
+
+function setSerialConnectedUi(connected, port, baudRate) {
+  const badge = $('serial-status-badge')
+  if (badge) {
+    badge.classList.remove('ok', 'bad', 'dim')
+    badge.classList.add(connected ? 'ok' : 'dim')
+    badge.textContent = connected
+      ? `${t('状态')}: ${t('已连接')} ${port || ''}${baudRate ? ` (${baudRate})` : ''}`
+      : `${t('状态')}: ${t('未连接')}`
+  }
+  if ($('btn-serial-open')) $('btn-serial-open').disabled = Boolean(connected)
+  if ($('btn-serial-close-port')) $('btn-serial-close-port').disabled = !connected
+  if ($('btn-serial-send')) $('btn-serial-send').disabled = !connected
+}
+
+function appendSerialLog(text) {
+  const box = $('serial-log')
+  if (!box) return
+  const now = new Date().toLocaleTimeString(globalThis.FixpointI18n?.language === 'en' ? 'en-GB' : 'zh-CN', { hour12: false })
+  box.textContent += `[${now}] ${text}\n`
+  box.scrollTop = box.scrollHeight
+}
+
+function stopSerialStream() {
+  if (serialStreamAbort) {
+    serialStreamAbort.abort()
+    serialStreamAbort = null
+  }
+}
+
+async function startSerialStream() {
+  stopSerialStream()
+  const controller = new AbortController()
+  serialStreamAbort = controller
+  try {
+    const response = await fetch('/api/serial/stream', {
+      headers: { accept: 'text/event-stream' },
+      signal: controller.signal,
+    })
+    if (!response.ok || !response.body) return
+    await consumePipelineStream(response, (frame) => {
+      if (!frame || typeof frame !== 'object') return
+      if (frame.type === 'snapshot') {
+        setSerialConnectedUi(frame.connected, frame.port, frame.baudRate)
+        if (Array.isArray(frame.lines) && frame.lines.length) {
+          const box = $('serial-log')
+          if (box) {
+            box.textContent = frame.lines.map((entry) => entry.text).join('\n') + '\n'
+            box.scrollTop = box.scrollHeight
+          }
+        }
+      } else if (frame.type === 'line') {
+        appendSerialLog(frame.line?.text ?? '')
+      } else if (frame.type === 'status') {
+        setSerialConnectedUi(frame.status === 'open', frame.port, frame.baudRate)
+      } else if (frame.type === 'error') {
+        appendSerialLog(`[ERR] ${frame.error || ''}`)
+      }
+    })
+  } catch (error) {
+    if (error?.name !== 'AbortError') appendSerialLog(`[ERR] ${error.message}`)
+  } finally {
+    if (serialStreamAbort === controller) serialStreamAbort = null
+  }
+}
+
+async function refreshSerialStatus() {
+  const msg = $('serial-friendly-msg')
+  const data = await api('/api/serial/status').catch((err) => ({ ok: false, ports: [], connected: false, friendlyMessage: err.message }))
+  fillSelect(
+    $('serial-port'),
+    (data.ports ?? []).map((p) => ({ value: p.port, text: `${p.port} — ${p.name}` })),
+    data.port,
+  )
+  if (data.baudRate && $('serial-baud')) $('serial-baud').value = String(data.baudRate)
+  if (msg) {
+    msg.textContent = data.busyFlash
+      ? `${data.friendlyMessage || ''} (${t('烧录进行中，暂不可打开串口')})`
+      : (data.friendlyMessage || '')
+  }
+  setSerialConnectedUi(data.connected, data.port, data.baudRate)
+  return data
+}
+
+async function openSerialPort() {
+  const port = $('serial-port')?.value ?? ''
+  const baudRate = Number($('serial-baud')?.value) || 115200
+  const data = await post('/api/serial/open', { port, baudRate }).catch((err) => ({ ok: false, error: err.message }))
+  if (!data.ok) {
+    appendSerialLog(`[ERR] ${data.error || t('打开串口失败')}`)
+    return
+  }
+  setSerialConnectedUi(true, data.port, data.baudRate)
+  startSerialStream()
+}
+
+async function closeSerialPort() {
+  const data = await post('/api/serial/close', {}).catch((err) => ({ ok: false, error: err.message }))
+  if (!data.ok) {
+    appendSerialLog(`[ERR] ${data.error || t('关闭串口失败')}`)
+    return
+  }
+  setSerialConnectedUi(false, '', 115200)
+}
+
+async function sendSerialText() {
+  const input = $('serial-send-input')
+  if (!input) return
+  const text = input.value
+  const appendNewline = $('serial-append-nl')?.checked !== false
+  const data = await post('/api/serial/send', { text, appendNewline }).catch((err) => ({ ok: false, error: err.message }))
+  if (!data.ok) {
+    appendSerialLog(`[ERR] ${data.error || t('发送失败')}`)
+    return
+  }
+  appendSerialLog(`> ${text}`)
+  input.value = ''
+}
+
+async function openSerialModal() {
+  const modal = $('serial-modal')
+  if (!modal) return
+  modal.classList.remove('hidden')
+  const st = await refreshSerialStatus()
+  if ($('serial-log') && !st?.connected && $('serial-log').textContent.trim() === '') {
+    $('serial-log').textContent = t('等待打开串口…')
+  }
+  startSerialStream()
+}
+
+function closeSerialModal() {
+  stopSerialStream()
+  $('serial-modal')?.classList.add('hidden')
 }
 
 /* ---------- boot ---------- */
@@ -4891,12 +6777,64 @@ async function devPipeline(dryRun) {
 async function boot() {
   // Apply the stored pane widths BEFORE Monaco measures its container.
   initPanes()
+  loadBreakpoints()
   // Bind STC ISP flash dialog handlers synchronously before async boot fetches so UI tests/clicks never race.
   $('btn-flash').onclick = openFlash
   $('btn-flash-close').onclick = closeFlash
   $('btn-flash-ports').onclick = () => refreshFlashStatus({ resetLog: false })
   $('btn-flash-start').onclick = startFlash
   $('btn-flash-cancel').onclick = cancelFlash
+  if ($('flash-mode')) {
+    $('flash-mode').onchange = () => {
+      flashModeBaudEdited = false
+      updateFlashModalForMode()
+    }
+  }
+  if ($('flash-transport')) {
+    $('flash-transport').onchange = () => {
+      flashModeBaudEdited = false
+      updateFlashModalForMode()
+    }
+  }
+  if ($('flash-baud')) {
+    $('flash-baud').onchange = () => {
+      flashModeBaudEdited = true
+    }
+  }
+  updateFlashModalForMode()
+  $('btn-flash-open-serial').onclick = () => {
+    closeFlash()
+    openSerialModal()
+  }
+  $('btn-debug').onclick = openDebugModal
+  $('btn-debug-close').onclick = closeDebugModal
+  $('btn-debug-refresh').onclick = refreshDebugStatus
+  $('btn-debug-connect').onclick = debugConnect
+  $('btn-debug-disconnect').onclick = debugDisconnect
+  $('btn-debug-enter').onclick = debugEnter
+  $('btn-debug-exit').onclick = debugExit
+  $('btn-debug-run').onclick = () => debugControl('run')
+  $('btn-debug-stop').onclick = () => debugControl('stop')
+  $('btn-debug-reset').onclick = () => debugControl('reset')
+  $('btn-debug-step').onclick = () => debugControl('stepInstruction')
+  $('btn-debug-step-over').onclick = () => debugControl('stepOver')
+  $('btn-debug-bp-set').onclick = debugSetBreakpoint
+  $('btn-debug-read').onclick = debugRead
+  $('btn-debug-write').onclick = debugWrite
+  $('btn-serial').onclick = openSerialModal
+  $('btn-serial-close').onclick = closeSerialModal
+  $('btn-serial-ports').onclick = refreshSerialStatus
+  $('btn-serial-open').onclick = openSerialPort
+  $('btn-serial-close-port').onclick = closeSerialPort
+  $('btn-serial-clear').onclick = () => { $('serial-log').textContent = '' }
+  $('btn-serial-send').onclick = sendSerialText
+  $('serial-send-input').onkeydown = (event) => {
+    if (event.key === 'Enter') sendSerialText()
+  }
+  $('btn-discovery-add').onclick = addDiscoveryIndex
+  $('btn-discovery-browse').onclick = browseDiscoveryCatalog
+  $('btn-updater-check').onclick = checkForUpdates
+  $('btn-updater-save').onclick = saveUpdaterConfig
   $('btn-devtools').onclick = openDevtools
   $('btn-devtools-close').onclick = closeDevtools
   $('btn-dev-lint').onclick = devLint
@@ -4906,8 +6844,60 @@ async function boot() {
   $('btn-dev-plugins').onclick = devPlugins
   $('btn-dev-pipeline-dry').onclick = () => devPipeline(true)
   $('btn-dev-pipeline-run').onclick = () => devPipeline(false)
+  $('btn-dev-pipeline-abort').onclick = abortPipeline
+  $('btn-search').onclick = openSearchModal
+  $('btn-search-close').onclick = closeSearchModal
+  $('btn-search-run').onclick = runProjectSearch
+  $('btn-search-replace-all').onclick = () => replaceProjectMatches()
+  $('search-query').onkeydown = (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      runProjectSearch()
+    }
+  }
+  $('btn-target-options').onclick = openTargetOptions
+  $('device-chip').onclick = openTargetOptions
+  $('btn-target-options-close').onclick = closeTargetOptions
+  $('btn-target-options-save').onclick = saveTargetOptions
+  $('btn-proteus').onclick = openProteusModal
+  $('btn-proteus-close').onclick = closeProteusModal
+  $('btn-proteus-refresh').onclick = refreshProteusStatus
+  $('btn-proteus-pick').onclick = pickProteusFile
+  $('btn-proteus-inspect').onclick = inspectProteusFile
+  $('btn-proteus-bind-dry').onclick = () => bindProteusHex(true)
+  $('btn-proteus-bind').onclick = () => bindProteusHex(false)
+  $('btn-proteus-launch').onclick = launchProteusSim
+  $('btn-proteus-run').onclick = runProteusSim
+  document.addEventListener('click', (event) => {
+    const menu = $('tree-context-menu')
+    if (menu && !menu.classList.contains('hidden') && !menu.contains(event.target)) {
+      closeTreeContextMenu()
+    }
+  })
+  window.addEventListener('resize', closeTreeContextMenu)
+  window.addEventListener('scroll', closeTreeContextMenu, true)
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !$('devtools-modal').classList.contains('hidden')) closeDevtools()
+    if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'f') {
+      event.preventDefault()
+      openSearchModal()
+      return
+    }
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'w') {
+      if (state.activeTabPath || state.current) {
+        event.preventDefault()
+        closeTab()
+        return
+      }
+    }
+    if (event.key === 'Escape') {
+      closeTreeContextMenu()
+      if (!$('devtools-modal').classList.contains('hidden')) closeDevtools()
+      if (!$('debug-modal').classList.contains('hidden')) closeDebugModal()
+      if (!$('serial-modal').classList.contains('hidden')) closeSerialModal()
+      if (!$('search-modal').classList.contains('hidden')) closeSearchModal()
+      if (!$('target-options-modal').classList.contains('hidden')) closeTargetOptions()
+      if (!$('proteus-modal').classList.contains('hidden')) closeProteusModal()
+    }
   })
   if ($('btn-flash-pick-dir')) {
     $('btn-flash-pick-dir').onclick = () => pickUniversalFlasherDir({ fromModal: false })
@@ -4999,8 +6989,8 @@ async function boot() {
   await setUiLanguage(settings.ui?.language ?? 'zh', { persist: false })
   await startMonaco()
   applyEditorSettings()
-  applyBackgroundDom(saved.background)
-  applySplashDom(saved.splash)
+  applyBackgroundDom(settings.background)
+  applySplashDom(settings.splash)
   renderAiChip(settings.ai)
   renderChatModelChip()
   renderInlineChip()
@@ -5011,9 +7001,14 @@ async function boot() {
   await refreshWorkspaceSelect()
   await loadWorkspace()
   select.onchange = async () => {
-    await post('/api/settings', { project: select.value, recent: [...new Set([select.value, ...(state.settings.recent ?? [])])] })
-    state.settings.project = select.value
-    await loadProject(select.value)
+    const nextProject = select.value
+    const ok = await loadProject(nextProject)
+    if (!ok) {
+      select.value = state.settings.project ?? ''
+      return
+    }
+    await post('/api/settings', { project: nextProject, recent: [...new Set([nextProject, ...(state.settings.recent ?? [])])] })
+    state.settings.project = nextProject
     startSync()
   }
 
@@ -5329,7 +7324,9 @@ async function boot() {
     if (!syncState.conflict || !state.current) return
     if (!confirm(t('放弃你在这个窗口里的修改，重新读磁盘上的版本？\n\n{path}', { path: state.current.path }))) return
     syncState.conflict = false
-    openFileByPath(state.current.path)
+    const tab = activeTab()
+    if (tab) tab.conflict = false
+    openFileByPath(state.current.path, { forceReload: true })
   }
   for (const tab of document.querySelectorAll('.settings-tabs .tab')) {
     tab.onclick = () => showSettingsTab(tab.dataset.tab)

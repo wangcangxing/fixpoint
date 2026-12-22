@@ -10,7 +10,19 @@ import {
   startUniversalFlash,
 } from '../../keil-universal-flasher.mjs';
 import { runBuildFlashPipeline } from '../../keil-pipeline.mjs';
+import { captureSerialWindow } from '../../keil-serial-capture.mjs';
 import { analyzeProjectMemory } from '../../keil-memory-map.mjs';
+
+const SERIAL_LOCK_ERROR = '串口监控正在占用 COM 口，请先关闭串口监控后再烧录';
+
+function isSerialMonitorBlocking(serialMonitor, targetPort) {
+  const snap = serialMonitor?.getSnapshot?.();
+  if (!snap?.connected) return false;
+  const requested = String(targetPort ?? '').trim().toUpperCase();
+  const activePort = String(snap.port ?? '').trim().toUpperCase();
+  if (!requested || !activePort) return true;
+  return requested === activePort;
+}
 
 export async function handleFlashRoute({
   req,
@@ -25,7 +37,42 @@ export async function handleFlashRoute({
   statOrNull,
   getActiveFlash,
   setActiveFlash,
+  serialMonitor,
+  pipelineHistory,
 }) {
+  /* ---------- pipeline run history (read-only) ---------- */
+  if (url.pathname === '/api/pipeline/runs' && req.method === 'GET') {
+    if (!pipelineHistory || typeof pipelineHistory.listRuns !== 'function') {
+      sendJson(res, 503, { ok: false, error: '流水线历史服务不可用' });
+      return true;
+    }
+    const rawLimit = Number(url.searchParams.get('limit') ?? 20);
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 20;
+    try {
+      const runs = await pipelineHistory.listRuns({ limit });
+      sendJson(res, 200, { ok: true, count: runs.length, runs });
+    } catch (err) {
+      sendJson(res, 500, { ok: false, error: err?.message || String(err) });
+    }
+    return true;
+  }
+
+  if (url.pathname.startsWith('/api/pipeline/runs/') && req.method === 'GET') {
+    let id = '';
+    try {
+      id = decodeURIComponent(url.pathname.slice('/api/pipeline/runs/'.length));
+    } catch {
+      id = '';
+    }
+    const run = pipelineHistory?.getRun && id ? await pipelineHistory.getRun(id).catch(() => null) : null;
+    if (!run) {
+      sendJson(res, 404, { ok: false, error: '未找到运行记录' });
+      return true;
+    }
+    sendJson(res, 200, { ok: true, run });
+    return true;
+  }
+
   /* ---------- STC ISP flashing (legacy /api/flash/*) ---------- */
   if (url.pathname === '/api/flash/status') {
     const probe = await discoverStcgal(run, settings.flash?.python ?? '');
@@ -57,6 +104,11 @@ export async function handleFlashRoute({
     const body = await readBody(req);
     const project = body.project || settings.project;
     const cfg = settings.flash ?? {};
+    const requestedPort = String(body.port || cfg.port || '').trim();
+    if (isSerialMonitorBlocking(serialMonitor, requestedPort)) {
+      sendJson(res, 409, { error: SERIAL_LOCK_ERROR });
+      return true;
+    }
     let filePath = typeof body.filePath === 'string' ? body.filePath.trim() : '';
     if (!filePath) {
       const info = project ? await readProjectInfo(project).catch(() => undefined) : undefined;
@@ -170,6 +222,10 @@ export async function handleFlashRoute({
       return true;
     }
     const body = await readBody(req);
+    if (isSerialMonitorBlocking(serialMonitor, body.port)) {
+      sendJson(res, 409, { error: SERIAL_LOCK_ERROR });
+      return true;
+    }
     const mode = String(body.mode ?? '').trim();
     if (!mode) {
       sendJson(res, 400, { error: '缺少 mode 参数' });
@@ -238,10 +294,6 @@ export async function handleFlashRoute({
   }
 
   if (url.pathname === '/api/pipeline/run') {
-    if (getActiveFlash()) {
-      sendJson(res, 409, { error: '已有烧录任务在运行' });
-      return true;
-    }
     const body = await readBody(req);
     const mode = String(body.mode ?? '').trim();
     if (!mode) {
@@ -270,7 +322,49 @@ export async function handleFlashRoute({
       overrideDir: body.overrideDir ? String(body.overrideDir).trim() : (settings.flash?.universalDir ?? ''),
       dryRun: body.dryRun !== false,
       skipBuild: Boolean(body.skipBuild),
+      verify: body.verify === undefined ? undefined : Boolean(body.verify),
+      serialCapture: body.serialCapture === undefined ? undefined : Boolean(body.serialCapture),
+      serialPort: body.serialPort ? String(body.serialPort).trim() : '',
+      serialBaud: optNum(body.serialBaud),
+      serialDurationMs: optNum(body.serialDurationMs) ?? 1500,
+      serialMaxLines: optNum(body.serialMaxLines) ?? 200,
+      serialCaptureRunner: serialMonitor
+        ? (opts) => captureSerialWindow({ monitor: serialMonitor, ...opts })
+        : undefined,
+      proteus: body.proteus ? String(body.proteus).trim() : '',
+      proteusSeconds: optNum(body.proteusSeconds) ?? 3,
+      proteusLog: body.proteusLog === undefined ? true : Boolean(body.proteusLog),
+      proteusNetlist: body.proteusNetlist ? String(body.proteusNetlist).trim() : '',
+      proteusScreenshot: body.proteusScreenshot ? String(body.proteusScreenshot).trim() : '',
+      proteusMcu: body.proteusMcu ? String(body.proteusMcu).trim() : '',
+      proteusExe: body.proteusExe ? String(body.proteusExe).trim() : '',
+      proteusWorkdir: body.proteusWorkdir ? String(body.proteusWorkdir).trim() : '',
+      proteusDir: body.proteusDir ? String(body.proteusDir).trim() : (settings.proteus?.bridgeDir ?? ''),
+      simulate: body.simulate === undefined ? undefined : Boolean(body.simulate),
       run,
+    };
+    if (!pipelineParams.dryRun) {
+      if (getActiveFlash()) {
+        sendJson(res, 409, { error: '已有烧录任务在运行' });
+        return true;
+      }
+      if (isSerialMonitorBlocking(serialMonitor, pipelineParams.port)) {
+        sendJson(res, 409, { error: SERIAL_LOCK_ERROR });
+        return true;
+      }
+    }
+    const abortController = new AbortController();
+    const activeTask = !pipelineParams.dryRun ? { cancel: () => abortController.abort() } : null;
+    if (activeTask) setActiveFlash(activeTask);
+    const persistRun = async (result) => {
+      if (!pipelineHistory || typeof pipelineHistory.saveRun !== 'function' || !result || typeof result !== 'object') {
+        return result;
+      }
+      const saved = await pipelineHistory
+        .saveRun(result, { project: pipelineParams.project, port: pipelineParams.port })
+        .catch(() => null);
+      if (saved?.id) result.runId = saved.id;
+      return result;
     };
     const accept = String(req.headers?.accept ?? '').toLowerCase();
     if (accept.includes('text/event-stream')) {
@@ -280,30 +374,54 @@ export async function handleFlashRoute({
         connection: 'keep-alive',
       });
       let clientGone = false;
-      res.on('close', () => {
+      const onDisconnect = () => {
         if (res.writableEnded) return;
         clientGone = true;
-      });
+        abortController.abort();
+      };
+      res.on?.('close', onDisconnect);
+      req.on?.('aborted', onDisconnect);
       const frame = (payload) => {
         if (!clientGone && !res.writableEnded && !res.destroyed) {
           res.write(`data: ${JSON.stringify(payload)}\n\n`);
         }
       };
       try {
-        const result = await runBuildFlashPipeline({
-          ...pipelineParams,
-          send: (event) => frame(event),
-        });
-        frame({ type: 'done', result });
+        const result = await persistRun(
+          await runBuildFlashPipeline({
+            ...pipelineParams,
+            signal: abortController.signal,
+            send: (event) => frame(event),
+          }),
+        );
+        if (!clientGone && !res.writableEnded) {
+          frame({ type: 'done', result });
+        }
       } catch (err) {
-        frame({ type: 'done', result: { ok: false, error: err?.message || String(err) } });
+        if (!clientGone && !res.writableEnded) {
+          frame({ type: 'done', result: { ok: false, error: err?.message || String(err) } });
+        }
       } finally {
+        if (typeof res.off === 'function') res.off('close', onDisconnect);
+        else res.removeListener?.('close', onDisconnect);
+        if (typeof req.off === 'function') req.off('aborted', onDisconnect);
+        else req.removeListener?.('aborted', onDisconnect);
+        if (activeTask && getActiveFlash() === activeTask) setActiveFlash(null);
         if (!res.writableEnded) res.end();
       }
       return true;
     }
-    const result = await runBuildFlashPipeline(pipelineParams);
-    sendJson(res, result.ok ? 200 : 400, result);
+    try {
+      const result = await persistRun(
+        await runBuildFlashPipeline({
+          ...pipelineParams,
+          signal: abortController.signal,
+        }),
+      );
+      sendJson(res, result.ok ? 200 : 400, result);
+    } finally {
+      if (activeTask && getActiveFlash() === activeTask) setActiveFlash(null);
+    }
     return true;
   }
 

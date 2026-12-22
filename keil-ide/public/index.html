@@ -44,12 +44,16 @@
           <button id="btn-build" class="primary"><svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.5 3.5L12.5 8L4.5 12.5V3.5Z" fill="currentColor"/></svg>编译 <kbd>F7</kbd></button>
           <button id="btn-rebuild" class="ghost"><svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13 8A5 5 0 1 1 11.5 4.5M13 2.5V5.5H10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>重编</button>
           <button id="btn-flash" class="ghost" title="通过 stcgal 经串口 ISP 烧录当前工程的 hex（STC 51，需断电上电冷启动握手）"><svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M9 1.5L4 9H8L7 14.5L12 7H8L9 1.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>烧录</button>
+          <button id="btn-debug" class="ghost" title="UVSOCK 调试与仿真器控制（连接、断点、单步、寄存器与内存读写）"><svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="9" r="3.2" stroke="currentColor" stroke-width="1.3"/><path d="M8 3.5V5.8M4.5 5.5L5.8 6.8M11.5 5.5L10.2 6.8M3.2 9H4.8M11.2 9H12.8M4.5 12.5L5.8 11.2M11.5 12.5L10.2 11.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>调试</button>
+          <button id="btn-serial" class="ghost" title="串口监控（收发调试日志，与烧录互斥）"><svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2.5" y="4" width="11" height="8" rx="1.5" stroke="currentColor" stroke-width="1.3"/><path d="M5 7H6.5M9.5 7H11M6.5 9.5H9.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>串口</button>
           <button id="btn-devtools" class="ghost" title="C51 检查 / 内存映射 / 定时器计算 / SFR 速查 / 编译烧录流水线"><svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M10.5 2.5A3.2 3.2 0 0 0 6.8 7.1L2.6 11.3A1.2 1.2 0 0 0 4.3 13L8.5 8.8A3.2 3.2 0 0 0 13.5 5.5L11.4 7.6L9.8 6L11.9 3.9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>工具</button>
+          <button id="btn-proteus" class="ghost" title="Proteus 虚拟仿真联动（检查 .pdsprj / 绑定 .hex / 启动仿真）"><svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="1.5" stroke="currentColor" stroke-width="1.3"/><path d="M5.5 6.5H10.5M5.5 9.5H8.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>Proteus</button>
         </div>
         <span class="spacer"></span>
         <div class="toolbar-group toolbar-project-actions" role="group" aria-label="工程动作">
           <button id="btn-new-project" class="ghost" title="新建一个工程（生成 .uvproj + main.c）">新建工程…</button>
           <button id="btn-open-project" class="ghost" title="打开已有的 .uvproj 工程">打开工程…</button>
+          <button id="btn-target-options" class="ghost" title="工程目标参数（晶振、内存模型、优化等级、HEX 与编译器后端）">工程属性</button>
           <button id="btn-reveal" class="ghost">打开 hex 目录</button>
           <button id="btn-settings" class="ghost"><svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.4"/><path d="M8 2V3.3M8 12.7V14M2 8H3.3M12.7 8H14M3.8 3.8L4.7 4.7M11.3 11.3L12.2 12.2M12.2 3.8L11.3 4.7M4.7 11.3L3.8 12.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>AI 设置</button>
         </div>
@@ -70,6 +74,7 @@
         <div class="pane-title">
           <span>工程文件</span>
           <span class="spacer"></span>
+          <button id="btn-search" class="tiny ghost" title="全工程搜索 / 替换 (Ctrl+Shift+F)">搜索</button>
           <button id="btn-new-file" class="tiny ghost" title="在当前工程里新建一个源文件">新建</button>
           <button id="btn-open-file" class="tiny ghost" title="打开文件（也支持工程之外的文件）">打开</button>
         </div>
@@ -89,7 +94,14 @@
       <div class="splitter" id="split-files" title="拖动调整文件树宽度（双击复位）"></div>
 
       <section class="pane editor">
-        <div id="file-tab" class="file-tab hidden"><span id="file-tab-name"></span><span id="file-tab-dirty" class="dirty-dot hidden">●</span><span id="file-tab-path" class="file-tab-path"></span></div>
+        <div id="file-tab" class="file-tab hidden">
+          <div id="file-tabs-list" class="file-tabs-list" role="tablist"></div>
+          <div class="file-tab-meta">
+            <span id="file-tab-name" class="file-tab-name"></span>
+            <span id="file-tab-dirty" class="dirty-dot hidden">●</span>
+            <span id="file-tab-path" class="file-tab-path"></span>
+          </div>
+        </div>
         <div id="empty-state" class="empty-state hidden">
           <h2>开始你的 8051 工程</h2>
           <p>新建一个工程，或打开已有的 Keil 工程，即可开始编辑、编译与 AI 辅助开发。</p>
@@ -202,6 +214,7 @@
           <span id="flash-engine" class="chip dim">引擎: 检查中…</span>
           <button id="btn-flash-pick-dir-modal" class="tiny" title="手动选择 Universal MCU Flasher 安装文件夹并自动识别模块">📁 选择安装文件夹</button>
           <button id="btn-flash-open-gui" class="tiny" title="启动独立的 Universal MCU Flasher 桌面端">⚡ 打开独立烧录器</button>
+          <button id="btn-flash-open-serial" class="tiny" title="切换到串口监控查看设备输出">串口监控</button>
           <span class="spacer"></span>
           <button id="btn-flash-close">关闭</button>
         </div>
@@ -222,12 +235,17 @@
           <label class="field"><span>目标型号 / 基址 (可选)</span><input id="flash-target" type="text" placeholder="如 stm32f103rc / esp32s3 / m328p" /></label>
         </div>
         <div class="modal-row">
-          <label class="field"><span>COM 口</span><select id="flash-port"></select></label>
-          <button id="btn-flash-ports" class="tiny" title="重新扫描串口">刷新</button>
-          <label class="field"><span>波特率</span><select id="flash-baud"></select></label>
-          <label class="field"><span>协议</span><select id="flash-protocol"></select></label>
+          <label class="field hidden" id="flash-probe-field"><span>SWD 探针</span><select id="flash-probe"><option value="">自动检测默认探针</option></select></label>
+          <label class="field hidden" id="flash-transport-field"><span>传输方式</span><select id="flash-transport"><option value="usb">USB ISP (直连)</option><option value="serial">串口 ISP</option></select></label>
+          <label class="field hidden" id="flash-address-field"><span>烧录基址 (可选)</span><input id="flash-address" type="text" placeholder="0x08000000" /></label>
         </div>
-        <label class="field">
+        <div class="modal-row">
+          <label class="field" id="flash-port-field"><span>COM 口</span><select id="flash-port"></select></label>
+          <button id="btn-flash-ports" class="tiny" title="重新扫描串口">刷新</button>
+          <label class="field" id="flash-baud-field"><span>波特率</span><select id="flash-baud"></select></label>
+          <label class="field" id="flash-protocol-field"><span>协议</span><select id="flash-protocol"></select></label>
+        </div>
+        <label class="field" id="flash-autoreset-field">
           <span><input type="checkbox" id="flash-autoreset" /> 自动复位（DTR，支持板卡免手动断电）</span>
         </label>
         <div class="modal-row">
@@ -325,6 +343,8 @@
             <button class="tab" data-tab="presets">预设提示词</button>
           <button class="tab" data-tab="files">文件</button>
           <button class="tab" data-tab="skills">技能</button>
+          <button class="tab" data-tab="discovery">资源发现</button>
+          <button class="tab" data-tab="compiler">编译器</button>
           <button class="tab" data-tab="flash">烧录</button>
             <button class="tab" data-tab="license">授权激活</button>
             <button class="tab" data-tab="about">诊断 / 关于</button>
@@ -474,6 +494,10 @@
         <label class="field">
           <span>参考上文上限（词元）</span>
           <input type="text" id="ai-inline-prompt-tokens" placeholder="2048" />
+        </label>
+        <label class="field">
+          <span>禁用补全文件模式</span>
+          <textarea id="ai-inline-disable-files" rows="2" placeholder="每行或逗号分隔，如 secrets/**, *.secret.h"></textarea>
         </label>
         <p class="hint" data-i18n-html="completion-help">
           <b>DeepSeek 的 FIM 补全只在 Beta 端点提供</b>：留空「补全端点」时会自动用
@@ -691,6 +715,55 @@
           <pre id="skills-roots" class="status"></pre>
         </section>
 
+        <section class="pane-tab" data-pane="discovery">
+          <div class="field">
+            <span>索引名称</span>
+            <input type="text" id="discovery-index-name" placeholder="可选，如 官方扩展源" />
+          </div>
+          <div class="field">
+            <span>索引 URL</span>
+            <input type="text" id="discovery-index-url" placeholder="https://example.com/index.json" />
+            <button type="button" id="btn-discovery-add" class="tiny">添加索引</button>
+          </div>
+          <div id="discovery-indexes" class="discovery-indexes"></div>
+          <div class="modal-row">
+            <label class="field">
+              <span>安装范围</span>
+              <select id="discovery-scope">
+                <option value="user">用户级（所有工程可用）</option>
+                <option value="project">工程级（当前工程）</option>
+              </select>
+            </label>
+            <button type="button" id="btn-discovery-browse" class="primary">浏览目录</button>
+            <span id="discovery-status" class="dim"></span>
+          </div>
+          <div id="discovery-catalog" class="discovery-catalog"></div>
+        </section>
+
+        <section class="pane-tab" data-pane="compiler">
+          <label class="field">
+            <span>编译后端</span>
+            <select id="compiler-backend">
+              <option value="keil">Keil C51 (UV4)</option>
+              <option value="sdcc">SDCC (mcs51)</option>
+              <option value="auto">自动（优先 Keil，缺失时回退 SDCC）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>SDCC 路径</span>
+            <input type="text" id="compiler-sdcc-path" placeholder="留空 = 自动探测（KEIL_SDCC_PATH / PATH / 默认目录）" />
+          </label>
+          <label class="field">
+            <span>SDCC 内存模型</span>
+            <select id="compiler-model">
+              <option value="small">small（默认，DATA 内部 RAM）</option>
+              <option value="medium">medium（PDATA 分页外部 RAM）</option>
+              <option value="large">large（XDATA 外部 RAM）</option>
+            </select>
+          </label>
+          <p class="hint">选择默认编译后端；SDCC 模式下会从当前器件自动读取 IRAM / XRAM / CODE 大小参数。</p>
+        </section>
+
         <section class="pane-tab" data-pane="flash">
           <label class="field">
             <span>Python 路径（留空 = 自动发现）</span>
@@ -729,6 +802,28 @@
             <span>用量与花费</span>
             <pre id="about-tokens" class="status"></pre>
           </label>
+          <hr class="settings-sep" />
+          <label class="field">
+            <span>启用自动更新</span>
+            <input type="checkbox" id="updater-enabled" />
+          </label>
+          <label class="field">
+            <span>自动下载更新</span>
+            <input type="checkbox" id="updater-autodownload" />
+          </label>
+          <label class="field">
+            <span>更新通道</span>
+            <input type="text" id="updater-channel" placeholder="latest" />
+          </label>
+          <label class="field">
+            <span>更新源 URL</span>
+            <input type="text" id="updater-feed-url" placeholder="留空 = 默认发布源（仅支持 http/https）" />
+          </label>
+          <div class="modal-row">
+            <button type="button" id="btn-updater-check" class="tiny">检查更新</button>
+            <button type="button" id="btn-updater-save" class="tiny">保存更新配置</button>
+            <span id="updater-status-label" class="dim">状态: 未检查</span>
+          </div>
           <p class="hint"><b>Fixpoint</b> · Powered by wangcangxing</p>
         </section>
 
@@ -839,6 +934,7 @@
             <span class="spacer"></span>
             <button id="btn-dev-pipeline-dry" class="tiny">预演（dry-run）</button>
             <button id="btn-dev-pipeline-run" class="tiny">执行</button>
+            <button id="btn-dev-pipeline-abort" class="tiny" disabled>中止</button>
           </div>
           <div class="modal-row">
             <label class="field"><span>烧录通道</span>
@@ -855,6 +951,285 @@
           </div>
           <div id="dev-pipeline-output" class="status dev-out">流水线：检查工程 → 编译 → 校验 hex → 烧录（默认 dry-run 只预演）</div>
         </section>
+      </div>
+    </div>
+
+    <div id="debug-modal" class="modal hidden">
+      <div class="modal-box wide">
+        <div class="settings-head">
+          <h3>UVSOCK 调试 / 仿真器</h3>
+          <span id="debug-status-badge" class="chip dim">状态: 未连接</span>
+          <span class="spacer"></span>
+          <button type="button" id="btn-debug-refresh" class="tiny">刷新状态</button>
+          <button type="button" id="btn-debug-close">关闭</button>
+        </div>
+        <p id="debug-friendly-msg" class="hint">正在检查调试桥接状态…</p>
+        <div class="modal-scroll">
+          <section class="debug-section">
+            <div class="modal-row">
+              <label class="field">
+                <span>连接模式</span>
+                <select id="debug-mode">
+                  <option value="attach">attach（连接已打开的 µVision）</option>
+                  <option value="auto">auto（自动启动仿真器）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>UVSOCK 端口</span>
+                <input type="text" id="debug-port" value="4823" placeholder="4823" />
+              </label>
+            </div>
+            <label class="field">
+              <span>工程路径</span>
+              <input type="text" id="debug-project" placeholder="留空 = 当前打开的工程 (.uvproj)" />
+            </label>
+            <div class="modal-row">
+              <button type="button" id="btn-debug-connect" class="primary tiny">连接</button>
+              <button type="button" id="btn-debug-disconnect" class="tiny">断开</button>
+              <button type="button" id="btn-debug-enter" class="tiny">进入调试</button>
+              <button type="button" id="btn-debug-exit" class="tiny">退出调试</button>
+              <span class="spacer"></span>
+              <span id="debug-exec-state" class="dim"></span>
+            </div>
+          </section>
+          <hr class="settings-sep" />
+          <section class="debug-section">
+            <div class="modal-row">
+              <b>运行控制</b>
+              <span class="spacer"></span>
+              <button type="button" id="btn-debug-run" class="tiny">运行</button>
+              <button type="button" id="btn-debug-stop" class="tiny">暂停</button>
+              <button type="button" id="btn-debug-reset" class="tiny">复位</button>
+              <button type="button" id="btn-debug-step" class="tiny">单步指令</button>
+              <button type="button" id="btn-debug-step-over" class="tiny">单步跳过</button>
+            </div>
+          </section>
+          <hr class="settings-sep" />
+          <section class="debug-section">
+            <div class="modal-row">
+              <label class="field">
+                <span>断点表达式</span>
+                <input type="text" id="debug-bp-expr" placeholder="如 main 或 main.c#12 或 0x0010" />
+              </label>
+              <button type="button" id="btn-debug-bp-set" class="tiny">设断点</button>
+            </div>
+            <div id="debug-bp-list" class="debug-bp-list"></div>
+          </section>
+          <hr class="settings-sep" />
+          <section class="debug-section">
+            <div class="modal-row">
+              <label class="field">
+                <span>检查类型</span>
+                <select id="debug-rw-kind">
+                  <option value="registers">全部寄存器 (只读)</option>
+                  <option value="register">单个寄存器 (读写)</option>
+                  <option value="memory">内存 (读写)</option>
+                  <option value="variable">变量 (读写)</option>
+                  <option value="expression">表达式求值 (只读)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>目标 / 地址</span>
+                <input type="text" id="debug-rw-target" placeholder="如 R0 / PC / counter / 0x0030" />
+              </label>
+              <label class="field">
+                <span>长度</span>
+                <input type="text" id="debug-rw-length" value="16" placeholder="16" />
+              </label>
+            </div>
+            <div class="modal-row">
+              <label class="field">
+                <span>写入值 / Hex 字节</span>
+                <input type="text" id="debug-rw-value" placeholder="如 0x55 或 12 34 AB" />
+              </label>
+              <button type="button" id="btn-debug-read" class="primary tiny">读取</button>
+              <button type="button" id="btn-debug-write" class="tiny">写入</button>
+            </div>
+            <pre id="debug-output" class="status dev-out">等待调试操作…</pre>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div id="serial-modal" class="modal hidden">
+      <div class="modal-box">
+        <div class="settings-head">
+          <h3>串口监控</h3>
+          <span id="serial-status-badge" class="chip dim">状态: 未连接</span>
+          <span class="spacer"></span>
+          <button type="button" id="btn-serial-close">关闭</button>
+        </div>
+        <p id="serial-friendly-msg" class="hint">正在检查可用串口…</p>
+        <div class="modal-row">
+          <label class="field"><span>COM 口</span><select id="serial-port"></select></label>
+          <button type="button" id="btn-serial-ports" class="tiny" title="重新扫描串口">刷新</button>
+          <label class="field"><span>波特率</span>
+            <select id="serial-baud">
+              <option value="9600">9600</option>
+              <option value="19200">19200</option>
+              <option value="38400">38400</option>
+              <option value="57600">57600</option>
+              <option value="115200" selected>115200</option>
+              <option value="230400">230400</option>
+              <option value="460800">460800</option>
+              <option value="921600">921600</option>
+            </select>
+          </label>
+        </div>
+        <div class="modal-row">
+          <button type="button" id="btn-serial-open" class="primary tiny">打开串口</button>
+          <button type="button" id="btn-serial-close-port" class="tiny" disabled>关闭串口</button>
+          <button type="button" id="btn-serial-clear" class="tiny ghost">清空日志</button>
+        </div>
+        <pre id="serial-log" class="status">等待打开串口…</pre>
+        <div class="modal-row">
+          <input type="text" id="serial-send-input" placeholder="输入发送内容，回车发送…" />
+          <label><input type="checkbox" id="serial-append-nl" checked /> 换行</label>
+          <button type="button" id="btn-serial-send" class="primary tiny" disabled>发送</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="tree-context-menu" class="tree-context-menu hidden" role="menu"></div>
+
+    <div id="search-modal" class="modal hidden">
+      <div class="modal-box wide">
+        <div class="settings-head">
+          <h3>全工程搜索 / 替换</h3>
+          <span id="search-summary" class="dim"></span>
+          <span class="spacer"></span>
+          <button type="button" id="btn-search-close">关闭</button>
+        </div>
+        <div class="modal-row">
+          <label class="field">
+            <span>搜索内容</span>
+            <input type="text" id="search-query" placeholder="输入关键字或正则表达式 (Ctrl+Shift+F)" />
+          </label>
+          <button type="button" id="btn-search-run" class="primary tiny">搜索</button>
+        </div>
+        <div class="modal-row">
+          <label class="field">
+            <span>替换为</span>
+            <input type="text" id="search-replace" placeholder="输入替换文本（留空则替换为空串）" />
+          </label>
+          <button type="button" id="btn-search-replace-all" class="tiny">全部替换</button>
+        </div>
+        <div class="modal-row">
+          <label><input type="checkbox" id="search-regex" /> 正则</label>
+          <label><input type="checkbox" id="search-case" /> 区分大小写</label>
+          <label><input type="checkbox" id="search-whole" /> 全字匹配</label>
+        </div>
+        <div id="search-results" class="search-results modal-scroll"></div>
+      </div>
+    </div>
+
+    <div id="target-options-modal" class="modal hidden">
+      <div class="modal-box">
+        <div class="settings-head">
+          <h3>工程目标参数（Target Options）</h3>
+          <span class="spacer"></span>
+          <button type="button" id="btn-target-options-close">关闭</button>
+        </div>
+        <label class="field">
+          <span>当前工程</span>
+          <input type="text" id="to-project" readonly />
+        </label>
+        <div class="modal-row">
+          <label class="field">
+            <span>目标器件</span>
+            <input type="text" id="to-device" readonly />
+          </label>
+          <label class="field">
+            <span>Target 名称</span>
+            <input type="text" id="to-target-name" readonly />
+          </label>
+        </div>
+        <div class="modal-row">
+          <label class="field">
+            <span>晶振频率 (MHz)</span>
+            <input type="text" id="to-xtal" placeholder="24" />
+          </label>
+          <label class="field">
+            <span>内存模型</span>
+            <select id="to-memory-model">
+              <option value="small">Small (DATA)</option>
+              <option value="compact">Compact (PDATA)</option>
+              <option value="large">Large (XDATA)</option>
+            </select>
+          </label>
+        </div>
+        <div class="modal-row">
+          <label class="field">
+            <span>优化等级</span>
+            <select id="to-optimize">
+              <option value="0">0 - 常量折叠</option>
+              <option value="1">1 - 死代码消除</option>
+              <option value="2">2 - 数据覆盖</option>
+              <option value="3">3 - 窥孔优化</option>
+              <option value="4">4 - 寄存器变量</option>
+              <option value="5">5 - 公共子表达式</option>
+              <option value="6">6 - 循环优化</option>
+              <option value="7">7 - 扩展访问优化</option>
+              <option value="8">8 - 公共尾合并 (默认)</option>
+              <option value="9">9 - 公共子程序合并</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>编译器后端</span>
+            <select id="to-compiler-backend">
+              <option value="keil">Keil C51 (UV4)</option>
+              <option value="sdcc">SDCC (mcs51)</option>
+              <option value="auto">自动（优先 Keil，缺失回退 SDCC）</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>生成 HEX 文件</span>
+          <input type="checkbox" id="to-create-hex" />
+        </label>
+        <p class="hint">修改会写入当前工程的 .uvproj（自动备份），编译器后端按当前工程独立记录在设置中。</p>
+        <div class="modal-row">
+          <button type="button" id="btn-target-options-save" class="primary">保存目标参数</button>
+          <span id="to-status" class="dim"></span>
+        </div>
+      </div>
+    </div>
+
+    <div id="proteus-modal" class="modal hidden">
+      <div class="modal-box wide">
+        <div class="settings-head">
+          <h3>Proteus 虚拟仿真联动</h3>
+          <span id="proteus-status-badge" class="chip dim">状态: 检查中…</span>
+          <span class="spacer"></span>
+          <button type="button" id="btn-proteus-refresh" class="tiny">刷新状态</button>
+          <button type="button" id="btn-proteus-close">关闭</button>
+        </div>
+        <p id="proteus-friendly-msg" class="hint">正在检查本地 Proteus 环境…</p>
+        <div class="modal-row">
+          <label class="field">
+            <span>Proteus 工程 (.pdsprj / .xml)</span>
+            <input type="text" id="proteus-pdsprj-path" placeholder="选择或输入 .pdsprj / .xml 文件路径" />
+          </label>
+          <button type="button" id="btn-proteus-pick" class="tiny">选择文件…</button>
+          <button type="button" id="btn-proteus-inspect" class="tiny">解析工程</button>
+        </div>
+        <div class="modal-row">
+          <label class="field">
+            <span>绑定固件 (.hex)</span>
+            <input type="text" id="proteus-hex-path" placeholder="留空 = 使用当前 Keil 工程生成的 .hex" />
+          </label>
+          <button type="button" id="btn-proteus-bind-dry" class="tiny">预演绑定</button>
+          <button type="button" id="btn-proteus-bind" class="primary tiny">写入绑定</button>
+          <button type="button" id="btn-proteus-launch" class="tiny">启动 Proteus</button>
+        </div>
+        <div class="modal-row">
+          <label class="field">
+            <span>仿真时长（秒）</span>
+            <input type="number" id="proteus-seconds" min="0" max="300" step="1" value="3" />
+          </label>
+          <button type="button" id="btn-proteus-run" class="primary tiny">运行仿真（隔离实例）</button>
+        </div>
+        <pre id="proteus-output" class="status dev-out">等待 Proteus 操作…</pre>
       </div>
     </div>
 
