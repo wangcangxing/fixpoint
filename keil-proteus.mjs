@@ -8,14 +8,12 @@
  *
  * @module keil-proteus
  */
-import { execFile, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path'
-import { promisify } from 'node:util'
+import { crc32 as zlibCrc32, deflateRawSync, inflateRawSync } from 'node:zlib'
 import { makeNodeRunner, readRegSz } from './keil-core.mjs'
-
-const execFileAsync = promisify(execFile)
 
 const PROTEUS_REG_KEYS = [
   'HKLM\\SOFTWARE\\WOW6432Node\\Labcenter Electronics\\Proteus 8 Professional',
@@ -175,26 +173,181 @@ function selectPreferredXmlEntry(xmlFiles) {
   return sorted[0]
 }
 
-function quotePsSingle(value) {
-  return `'${String(value).replaceAll("'", "''")}'`
+let crcLookupTable = null
+
+function crc32(buf) {
+  if (typeof zlibCrc32 === 'function') return zlibCrc32(buf) >>> 0
+  if (!crcLookupTable) {
+    crcLookupTable = new Uint32Array(256)
+    for (let n = 0; n < 256; n += 1) {
+      let c = n
+      for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+      crcLookupTable[n] = c >>> 0
+    }
+  }
+  let crc = 0xffffffff
+  for (let i = 0; i < buf.length; i += 1) crc = crcLookupTable[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8)
+  return (crc ^ 0xffffffff) >>> 0
 }
 
-async function defaultUnzipImpl({ zipPath, extractDir, projectFile }) {
-  await copyFile(projectFile, zipPath)
-  await mkdir(extractDir, { recursive: true })
-  const cmd = `Expand-Archive -LiteralPath ${quotePsSingle(zipPath)} -DestinationPath ${quotePsSingle(extractDir)} -Force`
-  await execFileAsync('powershell', ['-NoProfile', '-Command', cmd], {
-    windowsHide: true,
-    timeout: 15000,
-  })
+function findZipEocdOffset(buf) {
+  const minEocd = Math.max(0, buf.length - 65557)
+  for (let i = buf.length - 22; i >= minEocd; i -= 1) {
+    if (buf[i] === 0x50 && buf[i + 1] === 0x4b && buf[i + 2] === 0x05 && buf[i + 3] === 0x06) return i
+  }
+  return -1
+}
+
+/**
+ * Extract a ZIP buffer into `extractDir` using only Node's zlib. Supports stored
+ * and deflate entries; rejects encrypted / ZIP64 / escaping entry names.
+ */
+async function extractZipBuffer(buf, extractDir) {
+  const eocdOffset = findZipEocdOffset(buf)
+  if (eocdOffset === -1) throw new Error('ZIP 容器缺少中央目录 (EOCD)')
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10)
+  const cdSize = buf.readUInt32LE(eocdOffset + 12)
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16)
+  if (cdOffset === 0xffffffff || cdSize === 0xffffffff) throw new Error('不支持 ZIP64 压缩包')
+  if (cdOffset + cdSize > buf.length) throw new Error('ZIP 中央目录越界')
+
+  const rootResolved = resolve(extractDir)
+  await mkdir(rootResolved, { recursive: true })
+
+  let cursor = cdOffset
+  for (let index = 0; index < totalEntries; index += 1) {
+    if (cursor + 46 > buf.length || buf.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new Error('ZIP 中央目录项损坏')
+    }
+    const flags = buf.readUInt16LE(cursor + 8)
+    const method = buf.readUInt16LE(cursor + 10)
+    const expectedCrc = buf.readUInt32LE(cursor + 16)
+    const compSize = buf.readUInt32LE(cursor + 20)
+    const uncompSize = buf.readUInt32LE(cursor + 24)
+    const nameLen = buf.readUInt16LE(cursor + 28)
+    const extraLen = buf.readUInt16LE(cursor + 30)
+    const commentLen = buf.readUInt16LE(cursor + 32)
+    const localOffset = buf.readUInt32LE(cursor + 42)
+    if (cursor + 46 + nameLen > buf.length) throw new Error('ZIP 中央目录项越界')
+    const name = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8')
+    assertSafeZipEntryName(name)
+    if (flags & 0x0001) throw new Error(`不支持加密的 ZIP 条目 "${name}"`)
+    if (compSize === 0xffffffff || uncompSize === 0xffffffff || localOffset === 0xffffffff) {
+      throw new Error('不支持 ZIP64 压缩包')
+    }
+
+    const normalized = name.replace(/\\/g, '/')
+    const target = resolve(rootResolved, normalized)
+    if (!isPathWithin(rootResolved, target)) {
+      throw new Error(`Zip Slip detected: "${name}" escapes extraction directory`)
+    }
+    cursor += 46 + nameLen + extraLen + commentLen
+
+    if (normalized.endsWith('/')) {
+      await mkdir(target, { recursive: true })
+      continue
+    }
+    if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) {
+      throw new Error(`ZIP 本地文件头损坏: "${name}"`)
+    }
+    const localNameLen = buf.readUInt16LE(localOffset + 26)
+    const localExtraLen = buf.readUInt16LE(localOffset + 28)
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen
+    const dataEnd = dataStart + compSize
+    if (dataEnd > buf.length) throw new Error(`ZIP 条目数据越界: "${name}"`)
+    const raw = buf.subarray(dataStart, dataEnd)
+    let data
+    if (method === 0) data = Buffer.from(raw)
+    else if (method === 8) data = inflateRawSync(raw)
+    else throw new Error(`不支持的 ZIP 压缩方式 ${method}: "${name}"`)
+    if (data.length !== uncompSize) throw new Error(`ZIP 条目大小不符: "${name}"`)
+    if (crc32(data) !== expectedCrc) throw new Error(`ZIP 条目 CRC 校验失败: "${name}"`)
+    await mkdir(dirname(target), { recursive: true })
+    await writeFile(target, data)
+  }
+}
+
+async function defaultUnzipImpl({ extractDir, projectFile }) {
+  const buf = await readFile(projectFile)
+  await extractZipBuffer(buf, extractDir)
+}
+
+async function collectFilesForZip(rootDir, relDir = '', out = []) {
+  const dir = relDir ? join(rootDir, relDir) : rootDir
+  const entries = await readdir(dir, { withFileTypes: true })
+  entries.sort((a, b) => a.name.localeCompare(b.name))
+  for (const entry of entries) {
+    const rel = relDir ? `${relDir}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      await collectFilesForZip(rootDir, rel, out)
+    } else if (entry.isFile()) {
+      out.push({ full: join(dir, entry.name), name: rel })
+    }
+  }
+  return out
 }
 
 async function defaultZipImpl({ extractDir, zipPath }) {
-  const cmd = `Compress-Archive -Path (Join-Path ${quotePsSingle(extractDir)} '*') -DestinationPath ${quotePsSingle(zipPath)} -Force`
-  await execFileAsync('powershell', ['-NoProfile', '-Command', cmd], {
-    windowsHide: true,
-    timeout: 15000,
-  })
+  const files = await collectFilesForZip(extractDir)
+  const chunks = []
+  const central = []
+  let offset = 0
+  for (const file of files) {
+    const data = await readFile(file.full)
+    const nameBuf = Buffer.from(file.name, 'utf8')
+    const deflated = deflateRawSync(data)
+    const useDeflate = deflated.length < data.length
+    const body = useDeflate ? deflated : data
+    const method = useDeflate ? 8 : 0
+    const crc = crc32(data)
+
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0x0800, 6)
+    local.writeUInt16LE(method, 8)
+    local.writeUInt16LE(0, 10)
+    local.writeUInt16LE(0x21, 12)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(body.length, 18)
+    local.writeUInt32LE(data.length, 22)
+    local.writeUInt16LE(nameBuf.length, 26)
+    local.writeUInt16LE(0, 28)
+    chunks.push(local, nameBuf, body)
+
+    const cd = Buffer.alloc(46)
+    cd.writeUInt32LE(0x02014b50, 0)
+    cd.writeUInt16LE(20, 4)
+    cd.writeUInt16LE(20, 6)
+    cd.writeUInt16LE(0x0800, 8)
+    cd.writeUInt16LE(method, 10)
+    cd.writeUInt16LE(0, 12)
+    cd.writeUInt16LE(0x21, 14)
+    cd.writeUInt32LE(crc, 16)
+    cd.writeUInt32LE(body.length, 20)
+    cd.writeUInt32LE(data.length, 24)
+    cd.writeUInt16LE(nameBuf.length, 28)
+    cd.writeUInt16LE(0, 30)
+    cd.writeUInt16LE(0, 32)
+    cd.writeUInt16LE(0, 34)
+    cd.writeUInt16LE(0, 36)
+    cd.writeUInt32LE(0, 38)
+    cd.writeUInt32LE(offset, 42)
+    central.push(cd, nameBuf)
+    offset += 30 + nameBuf.length + body.length
+  }
+  const centralBuf = Buffer.concat(central)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(0, 4)
+  eocd.writeUInt16LE(0, 6)
+  eocd.writeUInt16LE(files.length, 8)
+  eocd.writeUInt16LE(files.length, 10)
+  eocd.writeUInt32LE(centralBuf.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  eocd.writeUInt16LE(0, 20)
+  const out = Buffer.concat([...chunks, centralBuf, eocd])
+  await writeFile(zipPath, out)
 }
 
 async function createPreWriteBackup(targetFile, existingBuffer, backup = { enabled: true, dir: '' }, projectDir = '') {

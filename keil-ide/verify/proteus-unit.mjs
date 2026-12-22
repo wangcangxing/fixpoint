@@ -6,11 +6,10 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
 import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { promisify } from 'node:util'
+import { crc32 as zlibCrc32 } from 'node:zlib'
 import {
   bindHexToProjectXml,
   bindHexToProteusProject,
@@ -20,8 +19,6 @@ import {
   parseProteusProjectXml,
 } from '../../keil-proteus.mjs'
 import { handleProteusRoute } from '../routes/proteus-routes.mjs'
-
-const execFileAsync = promisify(execFile)
 
 const SAMPLE_XML = `<PROJECT NAME="Blink">
   <COMPONENT REF="U1" NAME="AT89C51">
@@ -44,6 +41,46 @@ function buildZipWithLocalHeader(entryName, bodyText = 'test') {
   header.writeUInt16LE(0, 28)
   nameBuf.copy(header, 30)
   return Buffer.concat([header, dataBuf])
+}
+
+function buildStoredZip(entries) {
+  const chunks = []
+  const central = []
+  let offset = 0
+  for (const { name, data } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8')
+    const crc = zlibCrc32(data) >>> 0
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0x0800, 6)
+    local.writeUInt16LE(0, 8)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(data.length, 18)
+    local.writeUInt32LE(data.length, 22)
+    local.writeUInt16LE(nameBuf.length, 26)
+    chunks.push(local, nameBuf, data)
+    const cd = Buffer.alloc(46)
+    cd.writeUInt32LE(0x02014b50, 0)
+    cd.writeUInt16LE(20, 4)
+    cd.writeUInt16LE(20, 6)
+    cd.writeUInt16LE(0x0800, 8)
+    cd.writeUInt32LE(crc, 16)
+    cd.writeUInt32LE(data.length, 20)
+    cd.writeUInt32LE(data.length, 24)
+    cd.writeUInt16LE(nameBuf.length, 28)
+    cd.writeUInt32LE(offset, 42)
+    central.push(cd, nameBuf)
+    offset += 30 + nameBuf.length + data.length
+  }
+  const centralBuf = Buffer.concat(central)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(entries.length, 8)
+  eocd.writeUInt16LE(entries.length, 10)
+  eocd.writeUInt32LE(centralBuf.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  return Buffer.concat([...chunks, centralBuf, eocd])
 }
 
 function makeMockHttp(method, pathname, body = {}) {
@@ -201,45 +238,44 @@ test('bindHexToProteusProject creates backups, honors dryRun, and repacks ZIP .p
   }
 })
 
-if (process.platform === 'win32') {
-  test('real PowerShell Expand-Archive / Compress-Archive ZIP .pdsprj roundtrip preserves flat root entries', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'fp-proteus-ps-'))
-    try {
-      const seedDir = join(dir, 'seed')
-      await mkdir(seedDir, { recursive: true })
-      await writeFile(join(seedDir, 'PROJECT.XML'), SAMPLE_XML, 'utf8')
-      await writeFile(join(seedDir, 'ROOT.DSN'), 'ROOT_DSN_DATA', 'utf8')
+test('default Node ZIP extract/repack .pdsprj roundtrip preserves flat root entries', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'fp-proteus-zip-'))
+  try {
+    const pdsprj = join(dir, 'real.pdsprj')
+    await writeFile(
+      pdsprj,
+      buildStoredZip([
+        { name: 'PROJECT.XML', data: Buffer.from(SAMPLE_XML, 'utf8') },
+        { name: 'ROOT.DSN', data: Buffer.from('ROOT_DSN_DATA', 'utf8') },
+      ]),
+    )
 
-      const tempZip = join(dir, 'seed.zip')
-      const pdsprj = join(dir, 'real.pdsprj')
-      await execFileAsync(
-        'powershell',
-        ['-NoProfile', '-Command', `Compress-Archive -Path (Join-Path '${seedDir.replaceAll("'", "''")}' '*') -DestinationPath '${tempZip.replaceAll("'", "''")}' -Force`],
-        { windowsHide: true, timeout: 15000 },
-      )
-      const zipBuf = await readFile(tempZip)
-      await writeFile(pdsprj, zipBuf)
+    const inspected = await inspectProteusProject(pdsprj)
+    assert.equal(inspected.format, 'pdsprj-zip')
+    assert.equal(inspected.xmlEntry, 'PROJECT.XML')
+    assert.equal(inspected.firmware, 'old.hex')
 
-      const inspected = await inspectProteusProject(pdsprj)
-      assert.equal(inspected.format, 'pdsprj-zip')
-      assert.equal(inspected.xmlEntry, 'PROJECT.XML')
-      assert.equal(inspected.firmware, 'old.hex')
+    const bound = await bindHexToProteusProject({
+      projectFile: pdsprj,
+      hexPath: 'D:\\build\\real_app.hex',
+    })
+    assert.equal(bound.firmware, 'D:\\build\\real_app.hex')
+    assert.ok(bound.backup)
 
-      const bound = await bindHexToProteusProject({
-        projectFile: pdsprj,
-        hexPath: 'D:\\build\\real_app.hex',
-      })
-      assert.equal(bound.firmware, 'D:\\build\\real_app.hex')
-      assert.ok(bound.backup)
+    const reinspected = await inspectProteusProject(pdsprj)
+    assert.equal(reinspected.firmware, 'D:\\build\\real_app.hex')
+    assert.equal(reinspected.xmlEntry, 'PROJECT.XML')
 
-      const reinspected = await inspectProteusProject(pdsprj)
-      assert.equal(reinspected.firmware, 'D:\\build\\real_app.hex')
-      assert.equal(reinspected.xmlEntry, 'PROJECT.XML')
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  })
-}
+    // Repacked archive keeps flat root entries (no nested extract/out directory).
+    const zipText = (await readFile(pdsprj)).toString('latin1')
+    assert.ok(zipText.includes('PROJECT.XML'))
+    assert.ok(zipText.includes('ROOT.DSN'))
+    assert.ok(!zipText.includes('out/PROJECT.XML'))
+    assert.ok(!zipText.includes('extract/PROJECT.XML'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 
 test('discoverProteus never throws when missing and supports explicit path, env, and running check', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'fp-proteus-disc-'))

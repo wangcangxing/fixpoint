@@ -334,6 +334,7 @@ test('Proteus simulation stage attaches the analysed netlist (fixture, fake Simu
 });
 
 test('pipeline runs are persisted and exposed via /api/pipeline/runs', async (t) => {
+  const env = await createFakeVerifyEnv(t, 'keil-r2-hist-flasher-');
   const sandbox = await mkdtemp(join(tmpdir(), 'keil-r2-hist-http-'));
   const settingsPath = join(sandbox, 'settings.json');
   await writeFile(settingsPath, '{}\n', 'utf8');
@@ -375,10 +376,19 @@ test('pipeline runs are persisted and exposed via /api/pipeline/runs', async (t)
   const runRes = await fetch(`${base}/api/pipeline/run`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ project: demoProject, mode: 'c51', port: 'COM3', baud: 115200, dryRun: true, skipBuild: true }),
+    body: JSON.stringify({
+      project: demoProject,
+      mode: 'c51',
+      port: 'COM3',
+      baud: 115200,
+      dryRun: true,
+      skipBuild: true,
+      overrideDir: env.flasherDir,
+    }),
   });
-  assert.equal(runRes.status, 200);
-  const result = await runRes.json();
+  const runText = await runRes.text();
+  assert.equal(runRes.status, 200, `pipeline run returned ${runRes.status}: ${runText.slice(0, 1200)}`);
+  const result = JSON.parse(runText);
   assert.equal(result.ok, true);
   assert.match(String(result.runId ?? ''), /^\d{8}-\d{6}-\d{3}-[0-9a-f]{4}$/);
 
