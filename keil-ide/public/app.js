@@ -1744,7 +1744,7 @@ function updateFlashModalForMode() {
         baudSelect.value = '115200'
       }
     } else if (isStcNative) {
-      const rememberedBaud = state.flashStatus?.flash?.baud
+      const rememberedBaud = state.flashStatus?.flash?.baud ?? 115200
       if (!flashModeBaudEdited && baudSelect && rememberedBaud && [...baudSelect.options].some((o) => o.value === String(rememberedBaud))) {
         baudSelect.value = String(rememberedBaud)
       }

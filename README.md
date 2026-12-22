@@ -30,7 +30,7 @@
 - **跟随外部改动**：别的编辑器/git 改了文件会自动读入；**你有未保存修改时只提示冲突、绝不覆盖**
 - **Token 用量与花费**：分角色计量、有符号增量、按价格表估算
 - **闭环流水线**：`inspect → build（UV4）→ artifact（hex 大小/SHA-256）→ flash（universal-flasher）→ 串口采集 → 回读校验（不一致时用 BL51 `.m51`/`.map` 定位到函数/变量符号与偏移）→ Proteus 虚拟仿真与 SDF 网表分析`，默认 dry-run，真实写硬件需人工触发；运行历史落盘可查（见下）
-- **多模式烧录与回读**：通过同级仓库 `universal-flasher` 的 CLI 支持 6 种模式（`c51 / stm32-swd / stm32-isp / esp / wch / avr`），其中 `stm32-swd / stm32-isp / esp / avr` 支持回读校验；STC 8051 仍保留本机 stcgal 专用烧录弹层
+- **多模式烧录与回读**：通过同级仓库 `universal-flasher` 的 CLI 支持 6 种模式（`c51 / stm32-swd / stm32-isp / esp / wch / avr`），其中 `stm32-swd / stm32-isp / esp / avr` 支持回读校验；STC 8051 仍保留本机 stcgal 专用烧录弹层。烧录弹窗支持**按通道动态联动**（SWD 探针与基址、WCH USB/串口传输方式、ESP/AVR 独立安全提示与默认波特率）及按通道判定的串口占用互斥锁
 - **串口监视与 Proteus 仿真**：串口开关/读取/发送/状态（真 COM 口）；通过同级仓库 `proteus-bridge` 在隔离隐藏的 Proteus 实例上跑 `.pdsprj` 仿真、绑定固件、导出 Simulation Log 与 SDF 网表并分析（单节点网络、重复节点、未接入器件、MCU 引脚）
 - **插件系统（DSH / Cordis 风格）**：插件 = 带 `name / inject / Config / apply` 的 ESM 模块，通过 `ctx.tools.register` 注册统一工具；内置 **10 个插件共 27 个工具**（编译器、C51 lint、内存映射、定时器、SFR 速查、流水线、工作区文件读写、UVSOCK 调试、串口、Proteus），`GET /api/plugins` / `/api/tools`，`POST /api/tools/call`；配置声明与校验、禁用与错误回滚、外部插件 opt-in（见下）
 - **MCP 出口**：独立的 `mcp-server-keil/`（stdio MCP，v0.2.0，11 个工具）暴露编译、流水线、Proteus 与串口能力，与主应用共用同一份引擎实现
@@ -85,6 +85,12 @@ export function apply(ctx, config) {     // 同步 apply
 **桥接两个相邻仓库（进程边界，只复用其 CLI，不改对方代码）**：
 
 - `D:/program/universal-flasher`：`flasher-cli.js list-modes / doctor / read / flash`；6 种模式 `c51 / stm32-swd / stm32-isp / esp / wch / avr`，其中 `stm32-swd / stm32-isp / esp / avr` 支持回读（read）。
+- **Fixpoint 烧录弹窗按通道动态联动**（`keil-ide/public/index.html`、`keil-ide/public/app.js`、`keil-ide/routes/flash-routes.mjs`）：
+  - **`stm32-swd`**：显示 SWD 探针选择器（`#flash-probe`，由 `/api/universal-flash/status` 的 `probes` 列表填充，保留「自动检测默认探针」）与可选烧录基址（`#flash-address`，占位提示 `0x08000000`）；隐藏 COM 口、波特率、STC 协议、DTR 自动复位与传输方式；提示 3.3V `SWDIO / SWCLK / GND` 接线，发起烧录时省略 `port` / `baud`，后端 `modeUsesSerial` 判定无需串口并绕过串口监控 409 占用锁。
+  - **`wch`**：显示传输方式下拉（`#flash-transport`：`usb` 直连 / `serial` 串口 ISP）；仅在 `serial` 模式下显示 COM 口与波特率（默认 `115200`）；`usb` 模式下隐藏 COM 口并省略 `port` / `baud` 字段，后端绕过串口监控 409 锁。
+  - **`esp` / `avr`**：显示串口、波特率与通道专属 3.3V / BOOT+EN / 供电电压安全提示；未手动修改波特率时，`esp` 自动补充并默认 `460800`（提供 `921600` 选项）并显示可选基址（`#flash-address`，占位 `0x0 (App 常用 0x10000)`），`avr` 默认 `115200` 并提示老款 Arduino Nano Bootloader 需选择 `57600`。
+  - **`stm32-isp` / `c51` / `stc-native`**：显示对应 3.3V / `BOOT0=1` / 冷启动断电上电安全提示；`stm32-isp` 与 `c51` 默认波特率 `115200`，`stc-native` 独享协议（`#flash-protocol`）与 DTR 自动复位（`#flash-autoreset`）并在未记住波特率时回退 `115200`。
+  - **结构与路由验证**：`keil-ide/verify/universal-flasher-unit.mjs` 包含 `index.html` DOM/div 平衡（`147/147`）与 `app.js` 动态联动、载荷字段、回落波特率结构断言；`keil-ide/verify/pipeline-unit.mjs` 验证 `modeUsesSerial` 对 `wch` `serial` 的 409 拦截与 `stm32-swd` / `wch` `usb` 绕过串口占用锁逻辑。
 - `D:/program/proteus-bridge`：`node src/cli.mjs inspect|auto --json`；真实 `.pdsprj` 是 ZIP 容器，先按文件头 `PK\x03\x04` 分流（旧 XML 工程才回退旧解析）。
 - **自动发现顺序**：显式配置 / 环境变量（`UNIVERSAL_FLASHER_DIR` / `PROTEUS_BRIDGE_DIR`）→ 同级 `../universal-flasher` / `../proteus-bridge` → 打包目录 → `D:\program\...`。
 

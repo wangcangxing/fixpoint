@@ -24,6 +24,13 @@ function isSerialMonitorBlocking(serialMonitor, targetPort) {
   return requested === activePort;
 }
 
+function modeUsesSerial(mode, transport) {
+  const cleanMode = String(mode ?? '').trim().toLowerCase();
+  if (cleanMode === 'stm32-swd') return false;
+  if (cleanMode === 'wch') return String(transport ?? 'usb').trim().toLowerCase() === 'serial';
+  return true;
+}
+
 export async function handleFlashRoute({
   req,
   res,
@@ -222,13 +229,13 @@ export async function handleFlashRoute({
       return true;
     }
     const body = await readBody(req);
-    if (isSerialMonitorBlocking(serialMonitor, body.port)) {
-      sendJson(res, 409, { error: SERIAL_LOCK_ERROR });
-      return true;
-    }
     const mode = String(body.mode ?? '').trim();
     if (!mode) {
       sendJson(res, 400, { error: '缺少 mode 参数' });
+      return true;
+    }
+    if (!body.dryRun && modeUsesSerial(mode, body.transport) && isSerialMonitorBlocking(serialMonitor, body.port)) {
+      sendJson(res, 409, { error: SERIAL_LOCK_ERROR });
       return true;
     }
 
@@ -348,7 +355,12 @@ export async function handleFlashRoute({
         sendJson(res, 409, { error: '已有烧录任务在运行' });
         return true;
       }
-      if (isSerialMonitorBlocking(serialMonitor, pipelineParams.port)) {
+      const flashUsesSerial = modeUsesSerial(mode, pipelineParams.transport);
+      const captureUsesSerial = Boolean(pipelineParams.serialCapture);
+      if (
+        (flashUsesSerial && isSerialMonitorBlocking(serialMonitor, pipelineParams.port)) ||
+        (captureUsesSerial && isSerialMonitorBlocking(serialMonitor, pipelineParams.serialPort || pipelineParams.port))
+      ) {
         sendJson(res, 409, { error: SERIAL_LOCK_ERROR });
         return true;
       }

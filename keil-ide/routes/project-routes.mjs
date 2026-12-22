@@ -48,7 +48,7 @@ export async function handleProjectRoute({ req, res, url, settings, saveSettings
     }
     const body = await readJsonBody(req, res, readBody, sendJson)
     if (!body) return true
-    const project = String(body.project ?? settings?.project ?? '').trim()
+    const project = String(body.project ?? '').trim() || String(settings?.project ?? '').trim()
     const result = await renameProjectFile({
       project,
       path: body.path,
@@ -66,7 +66,7 @@ export async function handleProjectRoute({ req, res, url, settings, saveSettings
     }
     const body = await readJsonBody(req, res, readBody, sendJson)
     if (!body) return true
-    const project = String(body.project ?? settings?.project ?? '').trim()
+    const project = String(body.project ?? '').trim() || String(settings?.project ?? '').trim()
     const result = await deleteProjectFile({
       project,
       path: body.path,
@@ -84,7 +84,7 @@ export async function handleProjectRoute({ req, res, url, settings, saveSettings
     }
     const body = await readJsonBody(req, res, readBody, sendJson)
     if (!body) return true
-    const project = String(body.project ?? settings?.project ?? '').trim()
+    const project = String(body.project ?? '').trim() || String(settings?.project ?? '').trim()
     const result = await addFileToGroup({
       project,
       path: body.path ?? body.name,
@@ -102,7 +102,7 @@ export async function handleProjectRoute({ req, res, url, settings, saveSettings
     }
     const body = await readJsonBody(req, res, readBody, sendJson)
     if (!body) return true
-    const project = String(body.project ?? settings?.project ?? '').trim()
+    const project = String(body.project ?? '').trim() || String(settings?.project ?? '').trim()
     const result = await removeFileFromGroup({
       project,
       path: body.path ?? body.name,
@@ -115,7 +115,7 @@ export async function handleProjectRoute({ req, res, url, settings, saveSettings
 
   if (url.pathname === '/api/project/target-options') {
     if (req.method === 'GET') {
-      const project = String(url.searchParams.get('project') ?? settings?.project ?? '').trim()
+      const project = String(url.searchParams.get('project') ?? '').trim() || String(settings?.project ?? '').trim()
       if (!project) {
         sendJson(res, 400, { ok: false, code: 'INVALID_ARGS', error: 'no project selected' })
         return true
@@ -131,7 +131,7 @@ export async function handleProjectRoute({ req, res, url, settings, saveSettings
     if (req.method === 'POST') {
       const body = await readJsonBody(req, res, readBody, sendJson)
       if (!body) return true
-      const project = String(body.project ?? settings?.project ?? '').trim()
+      const project = String(body.project ?? '').trim() || String(settings?.project ?? '').trim()
       if (!project) {
         sendJson(res, 400, { ok: false, code: 'INVALID_ARGS', error: 'no project selected' })
         return true

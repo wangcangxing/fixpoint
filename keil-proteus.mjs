@@ -82,7 +82,7 @@ function assertSafeZipEntryName(entryName) {
  * Inspect ZIP central directory / local file headers (when present) to catch
  * Zip Slip traversal entries before extraction.
  */
-function validateZipArchiveEntries(buf) {
+export function validateZipArchiveEntries(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 30) return
 
   // Prefer Central Directory via EOCD (PK\x05\x06) when present.
@@ -95,21 +95,44 @@ function validateZipArchiveEntries(buf) {
     }
   }
   if (eocdOffset !== -1) {
+    const totalEntries = buf.readUInt16LE(eocdOffset + 10)
     const cdSize = buf.readUInt32LE(eocdOffset + 12)
     const cdOffset = buf.readUInt32LE(eocdOffset + 16)
-    let cursor = cdOffset
-    const end = Math.min(buf.length, cdOffset + cdSize)
-    while (cursor + 46 <= end) {
-      if (buf.readUInt32LE(cursor) !== 0x02014b50) break
-      const nameLen = buf.readUInt16LE(cursor + 28)
-      const extraLen = buf.readUInt16LE(cursor + 30)
-      const commentLen = buf.readUInt16LE(cursor + 32)
-      if (cursor + 46 + nameLen > buf.length) break
-      const name = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8')
-      assertSafeZipEntryName(name)
-      cursor += 46 + nameLen + extraLen + commentLen
+    if (cdOffset !== 0xffffffff && cdSize !== 0xffffffff) {
+      if (cdOffset + cdSize > buf.length) {
+        throw new Error('Zip Slip / corrupt ZIP: central directory out of bounds')
+      }
+      let cursor = cdOffset
+      const end = cdOffset + cdSize
+      let seen = 0
+      while (cursor < end) {
+        if (cursor + 46 > end || buf.readUInt32LE(cursor) !== 0x02014b50) {
+          throw new Error('Zip Slip / corrupt ZIP: malformed central directory entry')
+        }
+        const nameLen = buf.readUInt16LE(cursor + 28)
+        const extraLen = buf.readUInt16LE(cursor + 30)
+        const commentLen = buf.readUInt16LE(cursor + 32)
+        const localOffset = buf.readUInt32LE(cursor + 42)
+        if (cursor + 46 + nameLen > end) {
+          throw new Error('Zip Slip / corrupt ZIP: central directory entry name out of bounds')
+        }
+        const name = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8')
+        assertSafeZipEntryName(name)
+        if (localOffset !== 0xffffffff && localOffset + 30 <= buf.length && buf.readUInt32LE(localOffset) === 0x04034b50) {
+          const localNameLen = buf.readUInt16LE(localOffset + 26)
+          if (localOffset + 30 + localNameLen <= buf.length) {
+            const localName = buf.subarray(localOffset + 30, localOffset + 30 + localNameLen).toString('utf8')
+            assertSafeZipEntryName(localName)
+          }
+        }
+        cursor += 46 + nameLen + extraLen + commentLen
+        seen += 1
+      }
+      if (totalEntries !== 0xffff && seen !== totalEntries) {
+        throw new Error('Zip Slip / corrupt ZIP: central directory entry count mismatch')
+      }
+      return
     }
-    return
   }
 
   // Fallback: inspect Local File Headers (PK\x03\x04) when well-formed.
@@ -120,13 +143,20 @@ function validateZipArchiveEntries(buf) {
     const nameLen = buf.readUInt16LE(offset + 26)
     const extraLen = buf.readUInt16LE(offset + 28)
     if (compMethod > 99 || nameLen === 0 || nameLen > 1024 || offset + 30 + nameLen > buf.length) {
-      break
+      throw new Error('Zip Slip / corrupt ZIP: malformed local file header')
     }
     const name = buf.subarray(offset + 30, offset + 30 + nameLen).toString('utf8')
     assertSafeZipEntryName(name)
     const nextOffset = offset + 30 + nameLen + extraLen + compSize
     if (nextOffset <= offset || nextOffset > buf.length) break
     offset = nextOffset
+  }
+}
+
+export async function validateProteusZipFile(filePath) {
+  const buf = await readFile(filePath)
+  if (isZipBuffer(buf)) {
+    validateZipArchiveEntries(buf)
   }
 }
 
@@ -448,28 +478,28 @@ export function bindHexToProjectXml(xmlText, hexPath) {
   const escaped = escapeXmlAttr(cleanHex)
   const propAttrRe = /(<PROPERTY\b[^>]*\bNAME\s*=\s*["'](?:PROGRAM|HEX)["'][^>]*\bVALUE\s*=\s*)(["'])[^"']*\2/i
   if (propAttrRe.test(xmlText)) {
-    return xmlText.replace(propAttrRe, `$1"${escaped}"`)
+    return xmlText.replace(propAttrRe, (_m, prefix) => `${prefix}"${escaped}"`)
   }
 
   const propAttrRevRe = /(<PROPERTY\b[^>]*\bVALUE\s*=\s*)(["'])[^"']*\2([^>]*\bNAME\s*=\s*["'](?:PROGRAM|HEX)["'][^>]*)/i
   if (propAttrRevRe.test(xmlText)) {
-    return xmlText.replace(propAttrRevRe, `$1"${escaped}"$3`)
+    return xmlText.replace(propAttrRevRe, (_m, prefix, _quote, suffix) => `${prefix}"${escaped}"${suffix}`)
   }
 
   const tagRe = /(<(PROGRAM|HEX)\b[^>]*>)[\s\S]*?(<\/\2>)/i
   if (tagRe.test(xmlText)) {
-    return xmlText.replace(tagRe, `$1${escaped}$3`)
+    return xmlText.replace(tagRe, (_m, open, _tag, close) => `${open}${escaped}${close}`)
   }
 
   const injection = `<PROPERTY NAME="PROGRAM" VALUE="${escaped}"/>`
   if (/<\/COMPONENT>/i.test(xmlText)) {
-    return xmlText.replace(/<\/COMPONENT>/i, `  ${injection}\n</COMPONENT>`)
+    return xmlText.replace(/<\/COMPONENT>/i, (closeTag) => `  ${injection}\n${closeTag}`)
   }
   if (/<\/PROPERTIES>/i.test(xmlText)) {
-    return xmlText.replace(/<\/PROPERTIES>/i, `  ${injection}\n</PROPERTIES>`)
+    return xmlText.replace(/<\/PROPERTIES>/i, (closeTag) => `  ${injection}\n${closeTag}`)
   }
   if (/<\/PROJECT>/i.test(xmlText)) {
-    return xmlText.replace(/<\/PROJECT>/i, `  ${injection}\n</PROJECT>`)
+    return xmlText.replace(/<\/PROJECT>/i, (closeTag) => `  ${injection}\n${closeTag}`)
   }
   return `${xmlText.trimEnd()}\n${injection}\n`
 }

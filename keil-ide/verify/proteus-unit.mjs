@@ -454,3 +454,72 @@ test('handleProteusRoute handles status, inspect, bind with settings.backup, and
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('bindHexToProjectXml preserves literal $1/$&/$$ across all tag and attribute forms', () => {
+  const specialHex = 'D:\\fw\\a$1$&$$\\out.hex'
+
+  // 1) Standard <PROPERTY NAME="PROGRAM" VALUE="..."/>
+  const stdRes = bindHexToProjectXml(SAMPLE_XML, specialHex)
+  assert.equal(parseProteusProjectXml(stdRes).firmware, specialHex)
+  assert.ok(stdRes.includes('VALUE="D:\\fw\\a$1$&amp;$$\\out.hex"'))
+
+  // 2) Reversed VALUE before NAME
+  const revXml = '<PROJECT><COMPONENT REF="U1" NAME="AT89C51"><PROPERTY VALUE="old.hex" NAME="PROGRAM"/></COMPONENT></PROJECT>'
+  const revRes = bindHexToProjectXml(revXml, specialHex)
+  assert.equal(parseProteusProjectXml(revRes).firmware, specialHex)
+  assert.ok(revRes.includes('<PROPERTY VALUE="D:\\fw\\a$1$&amp;$$\\out.hex" NAME="PROGRAM"/>'))
+
+  // 3) <PROGRAM>...</PROGRAM> tag form
+  const tagXml = '<PROJECT><MCU REF="U2" NAME="STC89C52"><PROGRAM>old.hex</PROGRAM></MCU></PROJECT>'
+  const tagRes = bindHexToProjectXml(tagXml, specialHex)
+  assert.equal(parseProteusProjectXml(tagRes).firmware, specialHex)
+  assert.ok(tagRes.includes('<PROGRAM>D:\\fw\\a$1$&amp;$$\\out.hex</PROGRAM>'))
+
+  // 4) Injected tag when no existing PROGRAM/HEX property or tag
+  const injectXml = '<PROJECT><COMPONENT REF="U1" NAME="AT89C52"></COMPONENT></PROJECT>'
+  const injectRes = bindHexToProjectXml(injectXml, specialHex)
+  assert.equal(parseProteusProjectXml(injectRes).firmware, specialHex)
+  assert.ok(injectRes.includes('<PROPERTY NAME="PROGRAM" VALUE="D:\\fw\\a$1$&amp;$$\\out.hex"/>'))
+})
+
+test('handleProteusRoute rejects Zip Slip .pdsprj before calling bridge inspect or run', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'fp-proteus-zipslip-'))
+  try {
+    const slipProj = join(dir, 'evil.pdsprj')
+    await writeFile(slipProj, buildZipWithLocalHeader('../../escape.xml', SAMPLE_XML))
+
+    let bridgeInspectCalled = false
+    const inspectCtx = makeMockHttp('POST', '/api/proteus/inspect', { filePath: slipProj })
+    await handleProteusRoute({
+      ...inspectCtx,
+      settings: {},
+      readProjectInfo: async () => null,
+      inspectProteusViaBridge: async () => {
+        bridgeInspectCalled = true
+        return { ok: true, firmware: 'should-never-run.hex' }
+      },
+    })
+    assert.equal(bridgeInspectCalled, false)
+    assert.equal(inspectCtx.resState.statusCode, 400)
+    assert.equal(inspectCtx.resState.payload.ok, false)
+    assert.equal(inspectCtx.resState.payload.code, 'ZIP_SLIP')
+
+    let startAutoCalled = false
+    const runCtx = makeMockHttp('POST', '/api/proteus/run', { filePath: slipProj })
+    await handleProteusRoute({
+      ...runCtx,
+      settings: {},
+      readProjectInfo: async () => null,
+      startProteusAuto: () => {
+        startAutoCalled = true
+        return { cancel() {}, done: Promise.resolve({ ok: true, result: {} }) }
+      },
+    })
+    assert.equal(startAutoCalled, false)
+    assert.equal(runCtx.resState.statusCode, 400)
+    assert.equal(runCtx.resState.payload.ok, false)
+    assert.equal(runCtx.resState.payload.code, 'ZIP_SLIP')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

@@ -548,6 +548,14 @@ test('flash-routes: COM-port 409 lock and POST /api/pipeline/run SSE disconnect 
     assert.equal(rFlash.status, 409);
     assert.match((await rFlash.json()).error, /串口监控正在占用 COM 口/);
 
+    // Missing mode must return 400 BEFORE checking serial monitor lock
+    const rUnivNoMode = await fetch(`${base}/api/universal-flash/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ filePath: env.hexFile }),
+    });
+    assert.equal(rUnivNoMode.status, 400);
+
     const rUnivSame = await fetch(`${base}/api/universal-flash/start`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -562,6 +570,40 @@ test('flash-routes: COM-port 409 lock and POST /api/pipeline/run SSE disconnect 
     });
     assert.equal(rUnivUnspec.status, 409);
 
+    // wch with transport: 'serial' still returns 409 (both unspecified port and COM5)
+    const rUnivWchSerialUnspec = await fetch(`${base}/api/universal-flash/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'wch', transport: 'serial', filePath: env.hexFile }),
+    });
+    assert.equal(rUnivWchSerialUnspec.status, 409);
+
+    const rUnivWchSerialCom5 = await fetch(`${base}/api/universal-flash/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'wch', transport: 'serial', port: 'COM5', filePath: env.hexFile }),
+    });
+    assert.equal(rUnivWchSerialCom5.status, 409);
+
+    // stm32-swd and wch (transport: 'usb') without port are NOT blocked by 409 (dryRun)
+    const rUnivSwdDry = await fetch(`${base}/api/universal-flash/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'stm32-swd', filePath: env.hexFile, dryRun: true }),
+    });
+    assert.equal(rUnivSwdDry.status, 200);
+    const swdDryText = await rUnivSwdDry.text();
+    assert.match(swdDryText, /"success":true/);
+
+    const rUnivWchUsbDry = await fetch(`${base}/api/universal-flash/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'wch', transport: 'usb', filePath: env.hexFile, dryRun: true }),
+    });
+    assert.equal(rUnivWchUsbDry.status, 200);
+    const wchUsbDryText = await rUnivWchUsbDry.text();
+    assert.match(wchUsbDryText, /"success":true/);
+
     const rPipeReal = await fetch(`${base}/api/pipeline/run`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -569,6 +611,26 @@ test('flash-routes: COM-port 409 lock and POST /api/pipeline/run SSE disconnect 
     });
     assert.equal(rPipeReal.status, 409);
     assert.match((await rPipeReal.json()).error, /串口监控正在占用 COM 口/);
+
+    const rPipeC51Unspec = await fetch(`${base}/api/pipeline/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'c51', filePath: env.hexFile, dryRun: false }),
+    });
+    assert.equal(rPipeC51Unspec.status, 409);
+
+    const rPipeSwdWithCapture = await fetch(`${base}/api/pipeline/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'stm32-swd',
+        filePath: env.hexFile,
+        dryRun: false,
+        serialCapture: true,
+        serialPort: 'COM5',
+      }),
+    });
+    assert.equal(rPipeSwdWithCapture.status, 409);
 
     // dryRun is NOT blocked by serialMonitor
     const rPipeDry = await fetch(`${base}/api/pipeline/run`, {
@@ -633,6 +695,112 @@ test('flash-routes: COM-port 409 lock and POST /api/pipeline/run SSE disconnect 
     const cleanupMs = Date.now() - abortAt;
     assert.equal(activeFlash, null, 'activeFlash must be cleared after SSE client disconnect');
     assert.ok(cleanupMs < 3000, `expected SSE abort cleanup < 3000ms, took ${cleanupMs}ms`);
+  } finally {
+    if (prevUv4 === undefined) delete process.env.KEIL_UV4_PATH;
+    else process.env.KEIL_UV4_PATH = prevUv4;
+    server.closeAllConnections?.();
+    await new Promise((resolveClose) => server.close(resolveClose));
+    await rm(env.dir, { recursive: true, force: true });
+  }
+});
+
+test('flash-routes: non-dryRun non-serial modes (stm32-swd, wch usb) bypass 409 lock when serial monitor is connected (mock cli)', async () => {
+  const env = await createFakePipelineEnv({ flasherDelayMs: 0 });
+  const prevUv4 = process.env.KEIL_UV4_PATH;
+  process.env.KEIL_UV4_PATH = env.fakeUv4;
+
+  let activeFlash = null;
+  const serialMonitor = { getSnapshot: () => ({ connected: true, port: 'COM5', baudRate: 115200 }) };
+
+  const readBody = (req) => new Promise((resolveBody, rejectBody) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      try {
+        const txt = Buffer.concat(chunks).toString('utf8').trim();
+        resolveBody(txt ? JSON.parse(txt) : {});
+      } catch (err) {
+        rejectBody(err);
+      }
+    });
+    req.on('error', rejectBody);
+  });
+  const sendJson = (res, status, payload) => {
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(payload));
+  };
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const handled = await handleFlashRoute({
+      req,
+      res,
+      url,
+      settings: { project: env.uvproj, flash: { universalDir: env.flasherDir } },
+      saveSettings: async () => {},
+      run: async () => ({ exitCode: 0, stdout: '0 Error(s), 0 Warning(s).\n', stderr: '' }),
+      readBody,
+      sendJson,
+      readProjectInfo: async () => ({ project: env.uvproj, hexPath: env.hexFile, createHexFile: true }),
+      statOrNull: async () => ({ isFile: () => true }),
+      getActiveFlash: () => activeFlash,
+      setActiveFlash: (next) => { activeFlash = next; },
+      serialMonitor,
+    });
+    if (!handled) sendJson(res, 404, { error: 'not found' });
+  });
+
+  await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const rSwd = await fetch(`${base}/api/universal-flash/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'stm32-swd', filePath: env.hexFile, dryRun: false }),
+    });
+    assert.equal(rSwd.status, 200);
+    assert.match(await rSwd.text(), /"success":true/);
+
+    const rWchUsb = await fetch(`${base}/api/universal-flash/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'wch', transport: 'usb', filePath: env.hexFile, dryRun: false }),
+    });
+    assert.equal(rWchUsb.status, 200);
+    assert.match(await rWchUsb.text(), /"success":true/);
+
+    const rPipeSwd = await fetch(`${base}/api/pipeline/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        project: env.uvproj,
+        mode: 'stm32-swd',
+        dryRun: false,
+        skipBuild: true,
+        verify: false,
+        overrideDir: env.flasherDir,
+      }),
+    });
+    assert.equal(rPipeSwd.status, 200);
+    assert.equal((await rPipeSwd.json()).ok, true);
+
+    const rPipeWchUsb = await fetch(`${base}/api/pipeline/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        project: env.uvproj,
+        mode: 'wch',
+        transport: 'usb',
+        dryRun: false,
+        skipBuild: true,
+        verify: false,
+        overrideDir: env.flasherDir,
+      }),
+    });
+    assert.equal(rPipeWchUsb.status, 200);
+    assert.equal((await rPipeWchUsb.json()).ok, true);
   } finally {
     if (prevUv4 === undefined) delete process.env.KEIL_UV4_PATH;
     else process.env.KEIL_UV4_PATH = prevUv4;

@@ -198,20 +198,22 @@ body[data-bg-mode="image"] #bg-particles {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 7px 12px;
+  padding: 6px 10px;
   background: var(--panel-glass);
   border-bottom: 1px solid var(--line);
   flex: 0 0 auto;
 }
-.brand-icon { width: 18px; height: 18px; flex: 0 0 auto; color: var(--fg); }
-button .ico { width: 13px; height: 13px; flex: 0 0 auto; vertical-align: -2px; margin-right: 4px; opacity: 0.9; }
-.toolbar-row { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
-.toolbar-main { flex-wrap: wrap; }
-.toolbar-group { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.brand-icon { width: 17px; height: 17px; flex: 0 0 auto; color: var(--fg); }
+button .ico { width: 13px; height: 13px; flex: 0 0 auto; vertical-align: -2px; margin-right: 3px; opacity: 0.9; }
+.toolbar-row { display: flex; align-items: center; gap: 5px; min-width: 0; flex-wrap: wrap; }
+.toolbar-main { flex-wrap: wrap; gap: 4px; }
+.toolbar-group { display: flex; align-items: center; gap: 3px; min-width: 0; }
 .toolbar-group > button, .toolbar-group > select { flex: 0 0 auto; }
-.toolbar-brand { gap: 8px; }
-.toolbar-project { flex: 0 1 240px; }
-.toolbar-project select { flex: 1 1 auto; min-width: 90px; }
+.toolbar-main button { height: 28px; padding: 3px 6px; font-size: 12px; }
+.toolbar-main button.tiny { height: 28px; padding: 2px 6px; }
+.toolbar-brand { gap: 6px; }
+.toolbar-project { flex: 0 1 155px; }
+.toolbar-project select { flex: 1 1 auto; min-width: 80px; }
 .toolbar-build-actions, .toolbar-project-actions { flex-wrap: wrap; }
 .toolbar-label, .toolbar-group-title { color: var(--dim); font-size: 11px; white-space: nowrap; }
 .toolbar-divider { width: 1px; height: 18px; background: var(--line); flex: 0 0 1px; }
@@ -240,10 +242,10 @@ button .ico { width: 13px; height: 13px; flex: 0 0 auto; vertical-align: -2px; m
   border: 0;
 }
 .toolbar-language { display: flex; align-items: center; flex: 0 0 auto; max-width: 100%; margin-left: 2px; }
-.toolbar-language select { flex: 0 1 108px; min-width: 86px; max-width: 112px; font-size: 12px; padding: 4px 6px; }
+.toolbar-language select { flex: 0 1 82px; min-width: 72px; max-width: 88px; font-size: 12px; padding: 3px 5px; height: 28px; }
 /* Chips shrink and truncate rather than widening the toolbar. */
 .toolbar .chip { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; max-width: 38vw; }
-#project { flex: 1 1 160px; min-width: 90px; }
+#project { flex: 1 1 110px; min-width: 80px; }
 
 button {
   position: relative;
@@ -1211,8 +1213,8 @@ body.lang-en .toolbar-project, body.lang-en .toolbar-project-actions { max-width
   transform: rotate(180deg);
   color: var(--accent);
 }
-.toolbar-project .cselect-btn { flex: 1 1 160px; min-width: 90px; max-width: 460px; }
-.toolbar-language .cselect-btn { flex: 0 1 108px; min-width: 86px; max-width: 112px; font-size: 12px; padding: 4px 8px; }
+.toolbar-project .cselect-btn { flex: 1 1 110px; min-width: 80px; max-width: 460px; height: 28px; padding: 3px 7px; font-size: 12px; }
+.toolbar-language .cselect-btn { flex: 0 1 82px; min-width: 72px; max-width: 88px; font-size: 12px; padding: 3px 5px; height: 28px; }
 .workspace-bar .cselect-btn { flex: 1 1 auto; min-width: 0; font-size: 12px; padding: 2px 6px; }
 .chat .row .cselect-btn { flex: 1 1 120px; min-width: 0; }
 .field .cselect-btn { flex: 1 1 auto; min-width: 0; }
@@ -1493,6 +1495,10 @@ body.lang-en .workspace-bar .cselect-btn { flex-basis: 100%; }
 .file-tab-meta .dirty-dot { color: var(--err); }
 
 /* R2: Project-wide Search / Replace modal */
+#search-modal .modal-row .field { flex: 1 1 auto; min-width: 0; margin-bottom: 0; }
+#search-modal .modal-row .field > span { flex: 0 0 68px; }
+#debug-modal .modal-row .field { flex: 1 1 auto; min-width: 0; margin-bottom: 0; }
+#debug-modal .field > span { flex: 0 0 auto; min-width: 76px; white-space: nowrap; }
 .search-results {
   display: flex;
   flex-direction: column;

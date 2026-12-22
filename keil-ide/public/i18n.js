@@ -945,6 +945,7 @@
     '7 - 扩展访问优化': '7 - Extended access',
     '8 - 公共尾合并 (默认)': '8 - Common tail merging (default)',
     '9 - 公共子程序合并': '9 - Common subroutine merging',
+    '编译器后端': 'Compiler backend',
     '自动（优先 Keil，缺失回退 SDCC）': 'Auto (prefer Keil, fall back to SDCC)',
     '生成 HEX 文件': 'Create HEX file',
     '修改会写入当前工程的 .uvproj（自动备份），编译器后端按当前工程独立记录在设置中。': 'Changes are written to the project .uvproj (auto-backed up); compiler backend is saved per project in settings.',

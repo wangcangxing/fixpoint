@@ -11,6 +11,7 @@ import {
   discoverProteus as defaultDiscoverProteus,
   inspectProteusProject as defaultInspectProteusProject,
   launchProteusSimulation as defaultLaunchProteusSimulation,
+  validateProteusZipFile as defaultValidateProteusZipFile,
 } from '../../keil-proteus.mjs'
 import {
   discoverProteusBridge as defaultDiscoverProteusBridge,
@@ -60,6 +61,7 @@ export async function handleProteusRoute({
   discoverProteusBridge = defaultDiscoverProteusBridge,
   inspectProteusViaBridge = defaultInspectProteusViaBridge,
   startProteusAuto = defaultStartProteusAuto,
+  validateZipFile = defaultValidateProteusZipFile,
 }) {
   if (url.pathname === '/api/proteus/status') {
     if (req.method !== 'GET') {
@@ -148,6 +150,17 @@ export async function handleProteusRoute({
     // Real ZIP `.pdsprj` projects are parsed by `proteus-bridge inspect` (PROJECT.XML metadata,
     // FIRMWARE.XML, ROOT.DSN MCU scan). Legacy XML projects keep the local parser.
     if (/\.pdsprj$/i.test(filePath) && (await isZipHeader(filePath))) {
+      try {
+        await validateZipFile(filePath)
+      } catch (err) {
+        sendJson(res, 400, {
+          ok: false,
+          code: 'ZIP_SLIP',
+          error: err?.message || String(err),
+        })
+        return true
+      }
+
       const bridgeResult = await inspectProteusViaBridge({
         overrideDir: settings?.proteus?.bridgeDir ?? '',
         project: filePath,
@@ -331,6 +344,16 @@ export async function handleProteusRoute({
         ok: false,
         code: 'INVALID_PROJECT',
         error: '不是有效的 .pdsprj 工程（缺少 ZIP 头 PK\\x03\\x04）',
+      })
+      return true
+    }
+    try {
+      await validateZipFile(filePath)
+    } catch (err) {
+      sendJson(res, 400, {
+        ok: false,
+        code: 'ZIP_SLIP',
+        error: err?.message || String(err),
       })
       return true
     }

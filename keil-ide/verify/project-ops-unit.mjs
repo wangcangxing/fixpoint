@@ -511,5 +511,36 @@ test('handleProjectRoute dispatches R3 & R5 endpoints and persists projectCompil
     // Unmatched route returns false
     const unmatched = await callRoute('GET', '/api/other')
     assert.equal(unmatched.handled, false)
+
+    // Explicit empty string project falls back to settings.project
+    const emptyGet = await callRoute('GET', '/api/project/target-options?project=')
+    assert.equal(emptyGet.status, 200)
+    assert.equal(emptyGet.payload.ok, true)
+    assert.equal(emptyGet.payload.xtalMHz, 11.0592)
+
+    const emptyPost = await callRoute('POST', '/api/project/target-options', { project: '', optimizeLevel: 4 })
+    assert.equal(emptyPost.status, 200)
+    assert.equal(emptyPost.payload.optimizeLevel, 4)
+  })
+})
+
+test('renameProjectFile preserves literal $1/$&/$$ in newName without corrupting XML', async () => {
+  await inTempDir(async (dir) => {
+    const { projectDir, project } = await createSampleProject(dir, {
+      files: [{ name: 'main.c', fileType: 1 }, { name: 'target.c', fileType: 1 }],
+    })
+    const specialName = 'a$1$&$$.c'
+    const res = await renameProjectFile({ project, path: 'target.c', newName: specialName })
+    assert.equal(res.ok, true)
+    assert.equal(res.newPath, join(projectDir, specialName))
+    assert.equal(res.updatedProject, true)
+
+    const xmlAfter = await readFile(project, 'utf8')
+    assert.ok(xmlAfter.includes('<FileName>a$1$&amp;$$.c</FileName>'))
+    assert.ok(xmlAfter.includes('<FilePath>.\\a$1$&amp;$$.c</FilePath>'))
+    const info = await readProjectInfo(project)
+    const entry = info.declaredSources.find((s) => s.name === 'a$1$&amp;$$.c')
+    assert.ok(entry)
+    assert.equal(entry.path, '.\\a$1$&amp;$$.c')
   })
 })

@@ -189,6 +189,17 @@ test('R6 app.js: 烧录弹窗按通道动态联动并正确构造请求载荷', 
   assert.match(startFlashBody, /probeId/);
   assert.match(startFlashBody, /address/);
   assert.match(startFlashBody, /transport/);
+
+  // 5. isStcNative 未记住波特率时回退 115200（避免从 esp 切回保留 460800）
+  assert.match(modalFnBody, /state\.flashStatus\?\.flash\?\.baud\s*\?\?\s*115200/);
+
+  // 6. flash-routes.mjs 按通道判定串口占用锁，不对 SWD / WCH-USB / dryRun 误报 409
+  const routesPath = path.resolve('keil-ide/routes/flash-routes.mjs');
+  const routesJs = fs.readFileSync(routesPath, 'utf8');
+  assert.match(routesJs, /function modeUsesSerial\s*\(\s*mode,\s*transport\s*\)/);
+  assert.match(routesJs, /!body\.dryRun\s*&&\s*modeUsesSerial\(mode,\s*body\.transport\)\s*&&\s*isSerialMonitorBlocking/);
+  assert.match(routesJs, /modeUsesSerial\(mode,\s*pipelineParams\.transport\)/);
+  assert.match(routesJs, /pipelineParams\.serialCapture/);
 });
 
 test('buildUniversalReadArgs: 构造回读命令并始终带 --json 与 --out', () => {

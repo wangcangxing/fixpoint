@@ -173,7 +173,7 @@ function replaceOrInsertTag(blockText, tag, value, indent = '          ') {
   const escaped = xmlEscape(value)
   const re = new RegExp(`(<${tag}>)([\\s\\S]*?)(</${tag}>)`)
   if (re.test(blockText)) {
-    return blockText.replace(re, `$1${escaped}$3`)
+    return blockText.replace(re, (_m, open, _mid, close) => `${open}${escaped}${close}`)
   }
   const closeIdx = blockText.lastIndexOf('</')
   if (closeIdx === -1) return `${blockText}\n${indent}<${tag}>${escaped}</${tag}>`
@@ -552,7 +552,7 @@ export async function addFileToGroup({
     const entryXml = renderFileBlock(fileName, fileType, relPath, fileIndent)
     updatedGroupText = chosenGroup.text.replace(
       /<Files\s*\/>/,
-      `<Files>\n${entryXml}\n${groupChildIndent}</Files>`,
+      () => `<Files>\n${entryXml}\n${groupChildIndent}</Files>`,
     )
   } else {
     const groupChildIndent = detectChildIndent(chosenGroup.text, '          ')
