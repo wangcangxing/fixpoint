@@ -173,8 +173,13 @@ function runUnitLayer() {
     }
     if (res.status !== 0) {
       const lines = `${res.stdout || ''}\n${res.stderr || ''}`.trim().split(/\r?\n/)
-      const tail = lines.slice(-25).join('\n')
-      fail(name, tail || `退出码 ${res.status}（无输出）`)
+      // 先保留失败标题/错误行（只看尾部 25 行会丢掉真正的 not ok 与 error），再附尾部上下文。
+      const signal = lines
+        .filter((line) => /^\s*not ok\s|\berror:\s|AssertionError|ERR_TEST_FAILURE/.test(line))
+        .slice(0, 12)
+      const tail = lines.slice(-25)
+      const detail = [...new Set([...signal, ...tail])].join('\n')
+      fail(name, detail || `退出码 ${res.status}（无输出）`)
       continue
     }
     pass(name)

@@ -7,7 +7,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,7 +17,18 @@ import { handleDebugRoute } from '../routes/debug-routes.mjs'
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(here, '..', '..')
 const demoUvproj = join(repoRoot, 'demo', 'led.uvproj')
-const demoM51 = join(repoRoot, 'demo', 'Listings', 'led.m51')
+const fixtureM51 = join(here, 'fixtures', 'demo-led.m51')
+
+// Build a self-contained copy of the demo project plus the tracked linker-map
+// fixture, so these tests never depend on gitignored demo/Listings output.
+async function createDemoProject(dir) {
+  await mkdir(join(dir, 'Listings'), { recursive: true })
+  await copyFile(demoUvproj, join(dir, 'led.uvproj'))
+  await copyFile(join(repoRoot, 'demo', 'main.c'), join(dir, 'main.c'))
+  await copyFile(join(repoRoot, 'demo', 'STARTUP.A51'), join(dir, 'STARTUP.A51'))
+  await copyFile(fixtureM51, join(dir, 'Listings', 'led.m51'))
+  return join(dir, 'led.uvproj')
+}
 
 function createMockMcpSpawner(handler) {
   function spawnImpl() {
@@ -74,8 +85,8 @@ function makeMockHttp(method, pathname, body = {}) {
   }
 }
 
-test('parseM51LineTable parses real BL51 demo/Listings/led.m51 with multi-whitespace columns', async () => {
-  const m51Text = await readFile(demoM51, 'utf8')
+test('parseM51LineTable parses real BL51 map fixture with multi-whitespace columns', async () => {
+  const m51Text = await readFile(fixtureM51, 'utf8')
   const table = parseM51LineTable(m51Text)
   assert.ok(table.length >= 20)
   assert.ok(table.some((e) => e.module === '?C_STARTUP' && e.address === 0x0038 && e.line === 133))
@@ -94,44 +105,52 @@ test('parseM51LineTable parses real BL51 demo/Listings/led.m51 with multi-whites
 })
 
 test('resolvePcToSource resolves exact, masked 0xFFxxxx, closest <= PC, ?C_STARTUP, and missing .m51', async () => {
-  // Exact match at 0x0044 -> highest line 18 in MAIN
-  const exact = await resolvePcToSource({ pc: '0x0044', project: demoUvproj })
-  assert.ok(exact)
-  assert.equal(exact.file, join(repoRoot, 'demo', 'main.c'))
-  assert.equal(exact.line, 18)
-  assert.equal(exact.module, 'MAIN')
-  assert.equal(exact.address, 0x0044)
+  const tmp = await mkdtemp(join(tmpdir(), 'fp-pcmap-'))
+  try {
+    const projDir = join(tmp, 'demo')
+    const project = await createDemoProject(projDir)
 
-  // C51 CODE space prefix 0xFF0044 -> masked pc & 0xFFFF = 0x0044
-  const masked = await resolvePcToSource({ pc: '0xFF0044', project: demoUvproj })
-  assert.deepEqual(masked, exact)
+    // Exact match at 0x0044 -> highest line 18 in MAIN
+    const exact = await resolvePcToSource({ pc: '0x0044', project })
+    assert.ok(exact)
+    assert.equal(exact.file, join(projDir, 'main.c'))
+    assert.equal(exact.line, 18)
+    assert.equal(exact.module, 'MAIN')
+    assert.equal(exact.address, 0x0044)
 
-  // Decimal PC
-  const decimal = await resolvePcToSource({ pc: 68, project: demoUvproj })
-  assert.deepEqual(decimal, exact)
+    // C51 CODE space prefix 0xFF0044 -> masked pc & 0xFFFF = 0x0044
+    const masked = await resolvePcToSource({ pc: '0xFF0044', project })
+    assert.deepEqual(masked, exact)
 
-  // Closest address <= pc (0x0046 -> 0x0044 in MAIN)
-  const midInstr = await resolvePcToSource({ pc: 0x0046, project: demoUvproj })
-  assert.equal(midInstr.file, join(repoRoot, 'demo', 'main.c'))
-  assert.equal(midInstr.line, 18)
-  assert.equal(midInstr.address, 0x0044)
+    // Decimal PC
+    const decimal = await resolvePcToSource({ pc: 68, project })
+    assert.deepEqual(decimal, exact)
 
-  // ?C_STARTUP -> STARTUP.A51
-  const startup = await resolvePcToSource({ pc: '0x0038', project: demoUvproj })
-  assert.ok(startup)
-  assert.equal(startup.file, join(repoRoot, 'demo', 'STARTUP.A51'))
-  assert.equal(startup.line, 133)
-  assert.equal(startup.module, '?C_STARTUP')
+    // Closest address <= pc (0x0046 -> 0x0044 in MAIN)
+    const midInstr = await resolvePcToSource({ pc: 0x0046, project })
+    assert.equal(midInstr.file, join(projDir, 'main.c'))
+    assert.equal(midInstr.line, 18)
+    assert.equal(midInstr.address, 0x0044)
+
+    // ?C_STARTUP -> STARTUP.A51
+    const startup = await resolvePcToSource({ pc: '0x0038', project })
+    assert.ok(startup)
+    assert.equal(startup.file, join(projDir, 'STARTUP.A51'))
+    assert.equal(startup.line, 133)
+    assert.equal(startup.module, '?C_STARTUP')
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
 
   // Missing .m51 returns null gracefully
-  const tmp = await mkdtemp(join(tmpdir(), 'fp-nom51-'))
+  const tmpNoMap = await mkdtemp(join(tmpdir(), 'fp-nom51-'))
   try {
-    const fakeProj = join(tmp, 'empty.uvproj')
+    const fakeProj = join(tmpNoMap, 'empty.uvproj')
     await writeFile(fakeProj, '<Project><Targets><Target><TargetName>T</TargetName><TargetOption><TargetCommonOption><OutputName>empty</OutputName></TargetCommonOption></TargetOption></Target></Targets></Project>', 'utf8')
     const missing = await resolvePcToSource({ pc: '0x0003', project: fakeProj })
     assert.equal(missing, null)
   } finally {
-    await rm(tmp, { recursive: true, force: true })
+    await rm(tmpNoMap, { recursive: true, force: true })
   }
 
   assert.equal(await resolvePcToSource({ pc: 'invalid', project: demoUvproj }), null)
@@ -170,6 +189,9 @@ test('setBreakpoint keeps expression-only entries clean and stores optional file
 test('debug-routes handles GET /api/debug/pc, enriched control, and { file, line } breakpoint set', async () => {
   const tmp = await mkdtemp(join(tmpdir(), 'fp-dbg-pc-route-'))
   try {
+    const projDir = join(tmp, 'demo')
+    const tempProj = await createDemoProject(projDir)
+
     // 1) Disconnected GET /api/debug/pc
     const disconnectedClient = {
       getSnapshot: () => ({ connected: false, projectFile: '' }),
@@ -182,7 +204,7 @@ test('debug-routes handles GET /api/debug/pc, enriched control, and { file, line
     // 2) Connected GET /api/debug/pc with real demo .m51
     const mockClient = {
       _bps: [],
-      getSnapshot: () => ({ connected: true, projectFile: demoUvproj, breakpoints: mockClient._bps }),
+      getSnapshot: () => ({ connected: true, projectFile: tempProj, breakpoints: mockClient._bps }),
       readRegister: async ({ register }) => {
         assert.equal(register, 'PC')
         return { found: true, register: 'PC', value: '0xFF0003' }
@@ -204,13 +226,13 @@ test('debug-routes handles GET /api/debug/pc, enriched control, and { file, line
       listBreakpoints: () => mockClient._bps,
     }
 
-    const pcCtx = makeMockHttp('GET', `/api/debug/pc?project=${encodeURIComponent(demoUvproj)}`)
-    await handleDebugRoute({ ...pcCtx, settings: { project: demoUvproj }, uvscClient: mockClient })
+    const pcCtx = makeMockHttp('GET', `/api/debug/pc?project=${encodeURIComponent(tempProj)}`)
+    await handleDebugRoute({ ...pcCtx, settings: { project: tempProj }, uvscClient: mockClient })
     assert.equal(pcCtx.resState.statusCode, 200)
     assert.equal(pcCtx.resState.payload.connected, true)
     assert.equal(pcCtx.resState.payload.pc, 0xff0003)
     assert.equal(pcCtx.resState.payload.pcHex, '0xFF0003')
-    assert.equal(pcCtx.resState.payload.location.file, join(repoRoot, 'demo', 'main.c'))
+    assert.equal(pcCtx.resState.payload.location.file, join(projDir, 'main.c'))
     assert.equal(pcCtx.resState.payload.location.line, 30)
 
     // 3) Connected GET /api/debug/pc when .m51 absent -> location: null (never 500)
@@ -223,7 +245,7 @@ test('debug-routes handles GET /api/debug/pc, enriched control, and { file, line
 
     // 4) POST /api/debug/control stepOver resolves PC + pcLocation
     const stepCtx = makeMockHttp('POST', '/api/debug/control', { action: 'stepOver' })
-    await handleDebugRoute({ ...stepCtx, settings: { project: demoUvproj }, uvscClient: mockClient })
+    await handleDebugRoute({ ...stepCtx, settings: { project: tempProj }, uvscClient: mockClient })
     assert.equal(stepCtx.resState.statusCode, 200)
     assert.equal(stepCtx.resState.payload.action, 'stepOver')
     assert.equal(stepCtx.resState.payload.pcHex, '0xFF0003')
@@ -231,28 +253,28 @@ test('debug-routes handles GET /api/debug/pc, enriched control, and { file, line
 
     // 5) POST /api/debug/control stop honors explicit result.file / result.line
     const stopCtx = makeMockHttp('POST', '/api/debug/control', { action: 'stop' })
-    await handleDebugRoute({ ...stopCtx, settings: { project: demoUvproj }, uvscClient: mockClient })
+    await handleDebugRoute({ ...stopCtx, settings: { project: tempProj }, uvscClient: mockClient })
     assert.equal(stopCtx.resState.statusCode, 200)
     assert.equal(stopCtx.resState.payload.pcHex, '0x0044')
     assert.equal(stopCtx.resState.payload.pcLocation.line, 17)
 
     // 6) POST /api/debug/control run keeps running contract without pcLocation
     const runCtx = makeMockHttp('POST', '/api/debug/control', { action: 'run' })
-    await handleDebugRoute({ ...runCtx, settings: { project: demoUvproj }, uvscClient: mockClient })
+    await handleDebugRoute({ ...runCtx, settings: { project: tempProj }, uvscClient: mockClient })
     assert.equal(runCtx.resState.statusCode, 200)
     assert.equal(runCtx.resState.payload.execution_state, 'running')
     assert.equal(runCtx.resState.payload.pcLocation, undefined)
 
     // 7) POST /api/debug/breakpoint/set with { file, line }
-    const bpCtx = makeMockHttp('POST', '/api/debug/breakpoint/set', { file: join(repoRoot, 'demo', 'main.c'), line: 31 })
-    await handleDebugRoute({ ...bpCtx, settings: { project: demoUvproj }, uvscClient: mockClient })
+    const bpCtx = makeMockHttp('POST', '/api/debug/breakpoint/set', { file: join(projDir, 'main.c'), line: 31 })
+    await handleDebugRoute({ ...bpCtx, settings: { project: tempProj }, uvscClient: mockClient })
     assert.equal(bpCtx.resState.statusCode, 200)
     assert.equal(bpCtx.resState.payload.expression, 'main.c\\31')
     assert.equal(bpCtx.resState.payload.breakpoints[0].line, 31)
 
     // 8) POST /api/debug/breakpoint/set with invalid line -> 400
     const badBpCtx = makeMockHttp('POST', '/api/debug/breakpoint/set', { file: 'main.c', line: -5 })
-    await handleDebugRoute({ ...badBpCtx, settings: { project: demoUvproj }, uvscClient: mockClient })
+    await handleDebugRoute({ ...badBpCtx, settings: { project: tempProj }, uvscClient: mockClient })
     assert.equal(badBpCtx.resState.statusCode, 400)
   } finally {
     await rm(tmp, { recursive: true, force: true })

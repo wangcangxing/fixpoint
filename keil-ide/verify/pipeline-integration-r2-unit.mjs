@@ -13,7 +13,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +23,8 @@ import { loadExpectedFirmware } from '../../keil-firmware-verify.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
 const demoProject = join(root, 'demo', 'led.uvproj');
-const demoHex = join(root, 'demo', 'Objects', 'led.hex');
+const fixtureHex = join(here, 'fixtures', 'demo-led.hex');
+const fixtureMap = join(here, 'fixtures', 'demo-led.m51');
 const netlistFixture = join(here, 'fixtures', 'proteus-lcd1602.sdf');
 
 const freePort = () => new Promise((resolvePort, reject) => {
@@ -248,18 +249,23 @@ test('serial stage: skip reasons (not-requested, dry-run, no-serial-service, no-
   assert.equal(noPort.stages.serial.reason, 'no-port');
 });
 
-test('read-back mismatch is annotated with the nearest linker-map symbol (demo/led.m51)', async (t) => {
+test('read-back mismatch is annotated with the nearest linker-map symbol (tracked fixture)', async (t) => {
   const env = await createFakeVerifyEnv(t, 'keil-r2-symbols-');
-  const expected = loadExpectedFirmware(demoHex);
+  // Swap the synthetic app.hex for the real demo firmware fixture and provide
+  // its BL51 map next to the temp project, so no gitignored demo outputs are needed.
+  await copyFile(fixtureHex, env.hexFile);
+  await mkdir(join(env.dir, 'Listings'), { recursive: true });
+  await copyFile(fixtureMap, join(env.dir, 'Listings', 'app.m51'));
+  const expected = loadExpectedFirmware(fixtureHex);
   const bytes = new Array(expected.maxAddr - expected.minAddr + 1).fill(0xff);
   for (const [addr, value] of expected.bytes) bytes[addr - expected.minAddr] = value;
-  // Flip address 0x0005: `main` starts at C:0003H in demo/Listings/led.m51 -> main+0x2.
+  // Flip address 0x0005: `main` starts at C:0003H in demo-led.m51 -> main+0x2.
   const original = expected.bytes.get(0x0005);
   bytes[0x0005] = original ^ 0xff;
   await writeFile(env.readbackFile, JSON.stringify(bytes), 'utf8');
 
   const report = await runBuildFlashPipeline({
-    project: demoProject,
+    project: env.uvproj,
     mode: 'stm32-swd',
     target: 'stm32f103rc',
     overrideDir: env.flasherDir,
@@ -279,7 +285,7 @@ test('read-back mismatch is annotated with the nearest linker-map symbol (demo/l
   assert.equal(locations[0].symbol, 'main');
   assert.equal(locations[0].offset, 2);
   assert.equal(locations[0].offsetHex, '0x2');
-  assert.match(report.stages.verify.symbolMapFile, /led\.m51$/i);
+  assert.match(report.stages.verify.symbolMapFile, /app\.m51$/i);
   assert.match(report.stages.verify.error, /main\+0x2/);
   assert.match(report.reportMarkdown, /Source Location/);
   assert.match(report.reportMarkdown, /main\+0x2/);
@@ -305,7 +311,7 @@ test('Proteus simulation stage attaches the analysed netlist (fixture, fake Simu
         result: {
           ok: true,
           exit_code: 0,
-          firmware: { ref: 'U1', property: 'PROGRAM', path: demoHex, applied: true, in_netlist: true },
+          firmware: { ref: 'U1', property: 'PROGRAM', path: fixtureHex, applied: true, in_netlist: true },
           simulation: { started: true, stopped: true, ran_wall_seconds: 1 },
           log: { count: 1, lines: ['Read total of 83 bytes'] },
           netlist: { path: netlistFixture, parts: 11, nets: 41, bytes: 2712 },
@@ -369,7 +375,7 @@ test('pipeline runs are persisted and exposed via /api/pipeline/runs', async (t)
   const runRes = await fetch(`${base}/api/pipeline/run`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ project: demoProject, mode: 'c51', port: 'COM3', baud: 115200, dryRun: true }),
+    body: JSON.stringify({ project: demoProject, mode: 'c51', port: 'COM3', baud: 115200, dryRun: true, skipBuild: true }),
   });
   assert.equal(runRes.status, 200);
   const result = await runRes.json();

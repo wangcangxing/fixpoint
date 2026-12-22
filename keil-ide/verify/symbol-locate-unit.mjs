@@ -46,8 +46,7 @@ const SYNTH_MAP = [
   '',
 ].join('\r\n');
 
-const REAL_PROJECT = fileURLToPath(new URL('../../demo/led.uvproj', import.meta.url));
-const REAL_MAP = fileURLToPath(new URL('../../demo/Listings/led.m51', import.meta.url));
+const REAL_MAP = fileURLToPath(new URL('./fixtures/demo-led.m51', import.meta.url));
 
 test('parseSymbolAddressTable: parses real-formatted map, skips bit symbols in spaces, keeps system flags', () => {
   const table = parseSymbolAddressTable(SYNTH_MAP);
@@ -195,7 +194,7 @@ test('locateAddress: numeric and hex-string address forms are equivalent', () =>
   assert.equal(locateAddress(table, 0x0200).symbol, 'delay');
 });
 
-test('locateAddress / parseSymbolAddressTable: verified against the real demo/Listings/led.m51', () => {
+test('locateAddress / parseSymbolAddressTable: verified against the real BL51 map fixture', () => {
   assert.ok(existsSync(REAL_MAP), `missing fixture ${REAL_MAP}`);
   const text = readFileSync(REAL_MAP, 'utf8');
   const table = parseSymbolAddressTable(text);
@@ -281,10 +280,15 @@ test('findLinkerMapFile: discovers Listings/*.m51, Objects/*.map, root maps, and
     writeFileSync(join(projE, 'Listings', 'whatever.map'), SYNTH_MAP);
     assert.equal(findLinkerMapFile({ projectDir: projE }), resolve(projE, 'Listings', 'whatever.map'));
 
-    // Real repo demo project resolves to its real map.
-    if (existsSync(REAL_PROJECT) && existsSync(REAL_MAP)) {
-      assert.equal(findLinkerMapFile({ project: REAL_PROJECT }), resolve(REAL_MAP));
-    }
+    // The tracked real BL51 map fixture resolves through a project layout.
+    const projF = join(root, 'projF');
+    mkdirSync(join(projF, 'Listings'), { recursive: true });
+    writeFileSync(
+      join(projF, 'led.uvproj'),
+      '<Project><Target><OutputName>led</OutputName><ListingPath>.\\Listings\\</ListingPath><OutputDirectory>.\\Objects\\</OutputDirectory></Target></Project>',
+    );
+    writeFileSync(join(projF, 'Listings', 'led.m51'), readFileSync(REAL_MAP, 'utf8'));
+    assert.equal(findLinkerMapFile({ project: join(projF, 'led.uvproj') }), resolve(projF, 'Listings', 'led.m51'));
 
     // Missing directory / empty directory / no args: '' and never throws.
     const empty = join(root, 'empty');
@@ -343,50 +347,61 @@ test('annotateAddressesForProject: mapText success maps every address and format
   assert.equal(empty.symbolCount, 8);
 });
 
-test('annotateAddressesForProject: real demo/Listings/led.m51 via project discovery', () => {
-  if (!existsSync(REAL_PROJECT) || !existsSync(REAL_MAP)) return;
-  const result = annotateAddressesForProject({
-    project: REAL_PROJECT,
-    addresses: [0x0005, '0x0045', '0x0090'],
-  });
-  assert.equal(result.usable, true);
-  assert.equal(result.mapFile, resolve(REAL_MAP));
-  assert.ok(result.symbolCount > 0);
-  assert.equal(result.reason, undefined);
+test('annotateAddressesForProject: real BL51 map fixture via project discovery', () => {
+  const root = mkdtempSync(join(tmpdir(), 'keil-sym-real-'));
+  try {
+    const projDir = join(root, 'proj');
+    mkdirSync(join(projDir, 'Listings'), { recursive: true });
+    const projFile = join(projDir, 'led.uvproj');
+    const mapPath = join(projDir, 'Listings', 'led.m51');
+    writeFileSync(projFile, '<Project><Target><OutputName>led</OutputName><ListingPath>.\\Listings\\</ListingPath><OutputDirectory>.\\Objects\\</OutputDirectory></Target></Project>');
+    writeFileSync(mapPath, readFileSync(REAL_MAP, 'utf8'));
 
-  const [inMain, inDelay, codeAtData] = result.locations;
-  assert.equal(inMain.address, 5);
-  assert.equal(inMain.addressHex, '0x00000005');
-  assert.equal(inMain.found, true);
-  assert.equal(inMain.symbol, 'main');
-  assert.equal(inMain.rawName, 'main');
-  assert.equal(inMain.offset, 2);
-  assert.equal(inMain.offsetHex, '0x2');
-  assert.equal(inMain.detail, 'CODE:0003 PUBLIC');
-  assert.equal(inMain.nextSymbol, 'STARTUP1');
-  assert.equal(inMain.size, 0x0038 - 0x0003);
-  assert.equal(formatSymbolLocation(inMain), 'main+0x2');
+    const result = annotateAddressesForProject({
+      project: projFile,
+      addresses: [0x0005, '0x0045', '0x0090'],
+    });
+    assert.equal(result.usable, true);
+    assert.equal(result.mapFile, resolve(mapPath));
+    assert.ok(result.symbolCount > 0);
+    assert.equal(result.reason, undefined);
 
-  assert.equal(inDelay.symbol, 'delay');
-  assert.equal(inDelay.offset, 1);
-  assert.equal(inDelay.offsetHex, '0x1');
-  assert.equal(inDelay.nextSymbol, 'apply_config');
-  assert.equal(inDelay.size, 0x000b);
-  assert.equal(formatSymbolLocation(inDelay), 'delay+0x1');
+    const [inMain, inDelay, codeAtData] = result.locations;
+    assert.equal(inMain.address, 5);
+    assert.equal(inMain.addressHex, '0x00000005');
+    assert.equal(inMain.found, true);
+    assert.equal(inMain.symbol, 'main');
+    assert.equal(inMain.rawName, 'main');
+    assert.equal(inMain.offset, 2);
+    assert.equal(inMain.offsetHex, '0x2');
+    assert.equal(inMain.detail, 'CODE:0003 PUBLIC');
+    assert.equal(inMain.nextSymbol, 'STARTUP1');
+    assert.equal(inMain.size, 0x0038 - 0x0003);
+    assert.equal(formatSymbolLocation(inMain), 'main+0x2');
 
-  assert.equal(codeAtData.symbol, 'apply_config');
-  assert.equal(codeAtData.offset, 0x41);
+    assert.equal(inDelay.symbol, 'delay');
+    assert.equal(inDelay.offset, 1);
+    assert.equal(inDelay.offsetHex, '0x1');
+    assert.equal(inDelay.nextSymbol, 'apply_config');
+    assert.equal(inDelay.size, 0x000b);
+    assert.equal(formatSymbolLocation(inDelay), 'delay+0x1');
 
-  const data = annotateAddressesForProject({
-    project: REAL_PROJECT,
-    addresses: ['0x0090'],
-    space: 'DATA',
-  });
-  assert.equal(data.usable, true);
-  assert.equal(data.locations[0].symbol, 'P1');
-  assert.equal(data.locations[0].space, 'DATA');
-  assert.equal(data.locations[0].nextSymbol, 'PPAGE_SFR');
-  assert.equal(data.locations[0].size, 0x10);
+    assert.equal(codeAtData.symbol, 'apply_config');
+    assert.equal(codeAtData.offset, 0x41);
+
+    const data = annotateAddressesForProject({
+      project: projFile,
+      addresses: ['0x0090'],
+      space: 'DATA',
+    });
+    assert.equal(data.usable, true);
+    assert.equal(data.locations[0].symbol, 'P1');
+    assert.equal(data.locations[0].space, 'DATA');
+    assert.equal(data.locations[0].nextSymbol, 'PPAGE_SFR');
+    assert.equal(data.locations[0].size, 0x10);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('annotateAddressesForProject: explicit mapFile (absolute and relative) works; missing mapFile is unusable not fatal', () => {
