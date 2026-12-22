@@ -172,6 +172,7 @@ npx electron-builder@25 --prepackaged build/dist-packager/Fixpoint-win32-x64 `
 
 - 本仓库源代码采用 [PolyForm Noncommercial License 1.0.0](./LICENSE) 授权：个人学习、研究、实验等**非商业用途**可免费使用。
 - **商业用途**（企业内部生产经营、对外收费服务、集成进商业产品等）须另行取得书面商业授权，详见 [COMMERCIAL-LICENSE.md](./COMMERCIAL-LICENSE.md)。
+- 授权与商务联系：`wangcangxing@126.com`
 - 第三方组件（Monaco Editor、Electron）按各自的 MIT 许可证授权，不受本仓库许可证影响。
 
 ## 致谢

@@ -35,6 +35,7 @@ Fixpoint（本仓库 `keil-ai-loop`，GitHub 仓库 `wangcangxing/fixpoint`）�
 
 商业授权按项目或按年度/永久授权方式提供，具体范围、价格与交付内容以书面协议为准。请通过以下方式联系版权方：
 
+- 邮箱：[wangcangxing@126.com](mailto:wangcangxing@126.com)
 - GitHub：[@wangcangxing](https://github.com/wangcangxing)（可通过仓库 Issue 或 GitHub 主页所列联系方式）
 - 版权方：wangcangxing
 
