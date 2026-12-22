@@ -165,9 +165,14 @@ npx electron-builder@25 --prepackaged build/dist-packager/Fixpoint-win32-x64 `
 - 烧录：本机 stcgal 的 **STC 8051 串口 ISP** 弹层保留；同时通过 `universal-flasher` 支持 `c51 / stm32-swd / stm32-isp / esp / wch / avr` 6 种模式（其中 `stm32-swd / stm32-isp / esp / avr` 支持回读）。**真实烧录、真实芯片回读与真实串口（真 COM 口）尚未做真机验证**（用户已明确暂缓真机验证）；现有验证基于假烧录器 / 假串口 / 真实 UV4 / 真实隔离 Proteus 虚拟仿真
 - **只实测了部分样例**：集成与真实仿真验证覆盖 `LCD1602.pdsprj + demo/Objects/led.hex` 等样例，未覆盖所有工程
 - **SDF 网表分析的边界**：无法判断「器件引脚全集 / 多驱动 / 引脚冲突」，只报数据能支撑的问题（单节点网络、重复节点、未接入器件、MCU 引脚）
-- 安装包尚未随本轮重建（见「打包与安装包」）；本轮仓库改动尚未 `git commit`
+- 安装包尚未随本轮重建（见「打包与安装包」），`build/installer/` 里的旧产物不代表当前源码能力
 - 器件库读自你本机 Keil（本机为 2017 年版），**不含 STC / STC15 / N76E003**；这类芯片请选兼容的 `AT89C52`
-- **本仓库尚未选择开源许可证**：在补充许可证之前，默认保留所有权利，请勿直接复用代码。
+
+## 许可证
+
+- 本仓库源代码采用 [PolyForm Noncommercial License 1.0.0](./LICENSE) 授权：个人学习、研究、实验等**非商业用途**可免费使用。
+- **商业用途**（企业内部生产经营、对外收费服务、集成进商业产品等）须另行取得书面商业授权，详见 [COMMERCIAL-LICENSE.md](./COMMERCIAL-LICENSE.md)。
+- 第三方组件（Monaco Editor、Electron）按各自的 MIT 许可证授权，不受本仓库许可证影响。
 
 ## 致谢
 
