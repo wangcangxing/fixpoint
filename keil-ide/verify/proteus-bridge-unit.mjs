@@ -10,16 +10,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   buildProteusAutoArgs,
+  buildProteusBuildArgs,
+  buildProteusDesignValidateArgs,
   buildProteusInspectArgs,
+  buildProteusLibraryArgs,
+  buildProteusSchematicViaBridge,
+  buildProteusVerifyArgs,
   discoverProteusBridge,
   inspectProteusViaBridge,
+  libraryProteusViaBridge,
   resolveProteusBridgeRoot,
   startProteusAuto,
+  validateProteusDesignViaBridge,
+  verifyProteusSchematicViaBridge,
 } from '../../keil-proteus-bridge.mjs'
 import { runBuildFlashPipeline } from '../../keil-pipeline.mjs'
 
@@ -96,6 +104,162 @@ test('resolveProteusBridgeRoot + argv builders are pure and reject missing roots
     )
     const minimal = buildProteusAutoArgs({ cliPath: 'cli.mjs', project: 'a.pdsprj', seconds: 0 })
     assert.deepEqual(minimal, ['cli.mjs', 'auto', 'a.pdsprj', '--seconds', '0', '--json'])
+
+    // Schematic compiler commands (build / verify / design validate / library).
+    assert.deepEqual(
+      buildProteusBuildArgs({
+        cliPath: 'cli.mjs',
+        design: 'rc.json',
+        out: 'rc.pdsprj',
+        template: 'tpl.pdsprj',
+        labelFallback: false,
+        title: 'RC',
+        exe: 'PDS.EXE',
+      }),
+      [
+        'cli.mjs', 'build', 'rc.json', '-o', 'rc.pdsprj', '--template', 'tpl.pdsprj',
+        '--no-label-fallback', '--title', 'RC', '--exe', 'PDS.EXE', '--json',
+      ],
+    )
+    assert.deepEqual(buildProteusBuildArgs({ cliPath: 'cli.mjs', design: 'rc.json' }), [
+      'cli.mjs', 'build', 'rc.json', '--json',
+    ])
+    assert.deepEqual(
+      buildProteusVerifyArgs({
+        cliPath: 'cli.mjs',
+        project: 'rc.pdsprj',
+        design: 'rc.json',
+        template: 'tpl.pdsprj',
+        workdir: 'work',
+        exe: 'PDS.EXE',
+      }),
+      [
+        'cli.mjs', 'verify', 'rc.pdsprj', '--design', 'rc.json',
+        '--template', 'tpl.pdsprj', '--workdir', 'work', '--exe', 'PDS.EXE', '--json',
+      ],
+    )
+    assert.deepEqual(buildProteusDesignValidateArgs({ cliPath: 'cli.mjs', design: 'rc.json' }), [
+      'cli.mjs', 'design', 'validate', 'rc.json', '--json',
+    ])
+    assert.deepEqual(
+      buildProteusLibraryArgs({ cliPath: 'cli.mjs', action: 'search', query: '80C51', limit: 5 }),
+      ['cli.mjs', 'library', 'search', '80C51', '--limit', '5', '--json'],
+    )
+    assert.deepEqual(
+      buildProteusLibraryArgs({ cliPath: 'cli.mjs', action: 'pins', device: 'BUTTON', library: 'ACTIVE' }),
+      ['cli.mjs', 'library', 'pins', 'BUTTON', '--library', 'ACTIVE', '--json'],
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('schematic bridge commands parse JSON, keep verify mismatch reports, and validate inputs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'keil-pb-schem-'))
+  try {
+    const fake = await makeBridgeRoot(dir)
+    const calls = []
+    const runner = (stdout, exitCode = 0, stderr = '') => async (argv) => {
+      calls.push(argv)
+      return { exitCode, stdout: typeof stdout === 'string' ? stdout : JSON.stringify(stdout), stderr }
+    }
+
+    const build = await buildProteusSchematicViaBridge({
+      overrideDir: fake.root,
+      design: 'rc.json',
+      out: 'rc.pdsprj',
+      title: 'RC',
+      run: runner({ ok: true, output: 'D:/tmp/rc.pdsprj', counts: { parts: 2, nets: 2 }, warnings: [] }),
+    })
+    assert.equal(build.ok, true)
+    assert.equal(build.linked, true)
+    assert.equal(build.root, fake.root)
+    assert.equal(build.output, 'D:/tmp/rc.pdsprj')
+    assert.deepEqual(calls.at(-1).slice(2), ['build', 'rc.json', '-o', 'rc.pdsprj', '--title', 'RC', '--json'])
+
+    const buildError = await buildProteusSchematicViaBridge({
+      overrideDir: fake.root,
+      design: 'bad.json',
+      run: runner('', 1, '{"error":"未知器件位号: U9"}'),
+    })
+    assert.equal(buildError.ok, false)
+    assert.equal(buildError.code, 'BUILD_FAILED')
+    assert.equal(buildError.error, '未知器件位号: U9')
+
+    // verify exits 1 on a connectivity mismatch but still prints a full report on stdout.
+    const mismatch = {
+      ok: false,
+      project: 'D:/tmp/rc.pdsprj',
+      design: 'D:/tmp/rc.json',
+      comparison: {
+        summary: { partsExpected: 2, partsFound: 2, netsExpected: 2, netsMatched: 1, pinsExpected: 4, pinsMatched: 3 },
+        failures: [{ net: 'OUT', reason: 'open', missingPins: [], splitAcross: [], extraConnections: [] }],
+      },
+    }
+    const verifiedBad = await verifyProteusSchematicViaBridge({
+      overrideDir: fake.root,
+      project: 'rc.pdsprj',
+      design: 'rc.json',
+      run: runner(mismatch, 1),
+    })
+    assert.equal(verifiedBad.ok, false)
+    assert.equal(verifiedBad.code, undefined)
+    assert.equal(verifiedBad.comparison.summary.netsMatched, 1)
+    assert.equal(verifiedBad.comparison.failures[0].reason, 'open')
+    assert.deepEqual(calls.at(-1).slice(2), ['verify', 'rc.pdsprj', '--design', 'rc.json', '--json'])
+
+    const verifiedGood = await verifyProteusSchematicViaBridge({
+      overrideDir: fake.root,
+      project: 'rc.pdsprj',
+      design: 'rc.json',
+      run: runner({ ok: true, comparison: { summary: { netsMatched: 2 }, failures: [] } }),
+    })
+    assert.equal(verifiedGood.ok, true)
+    assert.equal(verifiedGood.comparison.summary.netsMatched, 2)
+
+    const validated = await validateProteusDesignViaBridge({
+      overrideDir: fake.root,
+      design: 'rc.json',
+      run: runner({ ok: true, stats: { parts: 2, nets: 2, terminals: 0, pins: 4 } }),
+    })
+    assert.equal(validated.ok, true)
+    assert.equal(validated.stats.parts, 2)
+
+    const found = await libraryProteusViaBridge({
+      overrideDir: fake.root,
+      action: 'search',
+      query: '80C51',
+      limit: 3,
+      run: runner({ ok: true, count: 1, devices: [{ name: '80C51', library: '80C51' }] }),
+    })
+    assert.equal(found.ok, true)
+    assert.equal(found.count, 1)
+    const pins = await libraryProteusViaBridge({
+      overrideDir: fake.root,
+      action: 'pins',
+      device: 'BUTTON',
+      library: 'ACTIVE',
+      run: runner({ ok: true, device: 'BUTTON', pins: [{ name: '1' }, { name: '2' }] }),
+    })
+    assert.equal(pins.pins.length, 2)
+
+    // Input guards never call the CLI.
+    const before = calls.length
+    assert.equal((await buildProteusSchematicViaBridge({ overrideDir: fake.root, design: '  ', run: runner({}) })).code, 'INVALID_INPUT')
+    assert.equal((await verifyProteusSchematicViaBridge({ overrideDir: fake.root, project: 'a.pdsprj', run: runner({}) })).code, 'INVALID_INPUT')
+    assert.equal((await validateProteusDesignViaBridge({ overrideDir: fake.root, run: runner({}) })).code, 'INVALID_INPUT')
+    assert.equal((await libraryProteusViaBridge({ overrideDir: fake.root, action: 'nope', run: runner({}) })).code, 'INVALID_INPUT')
+    assert.equal((await libraryProteusViaBridge({ overrideDir: fake.root, action: 'search', run: runner({}) })).code, 'INVALID_INPUT')
+    assert.equal((await libraryProteusViaBridge({ overrideDir: fake.root, action: 'pins', run: runner({}) })).code, 'INVALID_INPUT')
+    assert.equal(calls.length, before)
+
+    const missing = await buildProteusSchematicViaBridge({
+      overrideDir: join(dir, 'nope'),
+      design: 'rc.json',
+      run: runner({}),
+    })
+    assert.equal(missing.ok, false)
+    assert.equal(missing.code, 'BRIDGE_UNAVAILABLE')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -259,6 +423,55 @@ test('real proteus-bridge sibling link: inspect rejects a non-ZIP file through t
     assert.equal(res.ok, false)
     assert.equal(res.code, 'INSPECT_FAILED')
     assert.match(res.error, /ZIP|pdsprj/i)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('real proteus-bridge sibling link: offline design validate + build produce a ZIP .pdsprj through the actual CLI', async (t) => {
+  const resolved = resolveProteusBridgeRoot()
+  if (!resolved) {
+    t.skip('proteus-bridge not present beside workspace')
+    return
+  }
+  const dir = await mkdtemp(join(tmpdir(), 'keil-pb-real-schem-'))
+  try {
+    const design = join(dir, 'rc.json')
+    const out = join(dir, 'rc.pdsprj')
+    await writeFile(
+      design,
+      JSON.stringify({
+        schema: 'proteus811.design.v1',
+        title: 'RC low-pass',
+        parts: [
+          { ref: 'R1', device: 'RES', value: '2.2k', library: 'DEVICE' },
+          { ref: 'C1', device: 'CAP', value: '100n', library: 'DEVICE' },
+        ],
+        nets: [
+          { name: 'OUT', pins: ['R1.2', 'C1.1'], style: 'wire' },
+          { name: 'RET', pins: ['C1.2', 'R1.1'], style: 'label' },
+        ],
+      }),
+      'utf8',
+    )
+    const validated = await validateProteusDesignViaBridge({ design })
+    if (!validated.ok && /Python|python/i.test(validated.error || '')) {
+      t.skip('Python 3.10+ not available for the schematic compiler')
+      return
+    }
+    assert.equal(validated.ok, true, validated.error)
+    assert.equal(validated.stats.parts, 2)
+    assert.equal(validated.stats.nets, 2)
+
+    const built = await buildProteusSchematicViaBridge({ design, out })
+    assert.equal(built.ok, true, built.error)
+    assert.equal(built.output, out)
+    assert.equal(built.counts.parts, 2)
+    assert.equal(built.counts.nets, 2)
+    const bytes = await readFile(out)
+    assert.equal(bytes.subarray(0, 4).toString('binary'), 'PK\x03\x04')
+    // Reserved power names are surfaced as warnings (here there are none).
+    assert.deepEqual(built.warnings, [])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

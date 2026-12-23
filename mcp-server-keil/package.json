@@ -1,6 +1,6 @@
 {
   "name": "keil-c51-mcp-server",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "MCP server (stdio) exposing Keil C51 / uVision command-line build tools for 8051 projects.",
   "type": "module",

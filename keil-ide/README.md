@@ -321,16 +321,17 @@ Remove-Item "$out\resources\default_app.asar"
 
 ## Proteus 虚拟仿真桥
 
-通过同级仓库 `D:\program\proteus-bridge`（`node src/cli.mjs inspect|auto --json`，进程边界，不改对方代码）驱动隔离隐藏的 Proteus 实例：
+通过同级仓库 `D:\program\proteus-bridge`（`node src/cli.mjs inspect|auto|build|verify|design validate|library --json`，进程边界，不改对方代码）驱动隔离隐藏的 Proteus 实例，并离线编译/校验原理图：
 
 - 真实 `.pdsprj` 是 ZIP 容器，先按文件头 `PK\x03\x04` 分流；旧 XML 工程才回退旧解析。
 - 自动发现顺序：显式配置 / `PROTEUS_BRIDGE_DIR` → 同级 `../proteus-bridge` → 打包目录 → `D:\program\proteus-bridge`。
-- HTTP：`GET /api/proteus/status`（返回本地 Proteus 信息与 `bridge` 信息）、`POST /api/proteus/inspect`（真实 ZIP 走 bridge）、`POST /api/proteus/bind`、`POST /api/proteus/launch`、`POST /api/proteus/run`。插件 `keil-proteus`：`keil_proteus_status / inspect / run`。
+- HTTP：`GET /api/proteus/status`（返回本地 Proteus 信息与 `bridge` 信息）、`POST /api/proteus/inspect`（真实 ZIP 走 bridge）、`POST /api/proteus/bind`、`POST /api/proteus/launch`、`POST /api/proteus/run`。插件 `keil-proteus`（7 个工具）：`keil_proteus_status / inspect / run`（仿真）+ `keil_proteus_design_validate / library / build / verify`（原理图）。
+- **自动摆放与自动连线**：`keil_proteus_library` 查器件与真实引脚名 → 写设计 JSON（schema `proteus811.design.v1`）→ `keil_proteus_design_validate` 离线校验 → `keil_proteus_build` 按符号真实外框自动摆放 + A* 迷宫布线并字节级写入 `.pdsprj`（不启动 Proteus）→ `keil_proteus_verify` 在隔离 Proteus 实例导出原生 SDF 网表，与设计逻辑网表按连通性比对（器件、逐网络引脚闭包、短路/开路）。`build` / `verify` 需用户审批；`design_validate` / `library` 只读自动批准。网络标签不要用保留电源名 `GND / VCC / VDD / VSS / VEE`（改用 terminals 的 power/ground 或改名如 `RET`），否则网表编译器会导出损坏文件。
 - **SDF 网表分析**（`keil-netlist-analyze.mjs`）：问题清单含单节点/空网络、同网络重复节点、未接入任何网络的器件、MCU 引脚提取；**判断不了「器件引脚全集 / 多驱动 / 引脚冲突」**，只报数据能支撑的问题。
 
 ## 插件与工具
 
-当前 **10 个内置插件 / 27 个工具**，`GET /api/plugins` 计数与之一致（`keil-builtin-plugins.mjs`）：
+当前 **10 个内置插件 / 31 个工具**，`GET /api/plugins` 计数与之一致（`keil-builtin-plugins.mjs`）：
 
 | 插件 | 工具 |
 |---|---|
@@ -343,11 +344,11 @@ Remove-Item "$out\resources\default_app.asar"
 | `keil-workspace` | `keil_read_file`、`keil_write_file`、`keil_patch_file`、`keil_grep` |
 | `keil-debug` | 7 个 UVSOCK 调试工具（`keil_debug_status/read/connect/session/control/breakpoint/write`） |
 | `keil-serial` | `keil_serial_status`、`keil_serial_open`、`keil_serial_read`、`keil_serial_send`、`keil_serial_close` |
-| `keil-proteus` | `keil_proteus_status`、`keil_proteus_inspect`、`keil_proteus_run` |
+| `keil-proteus` | `keil_proteus_status`、`keil_proteus_inspect`、`keil_proteus_run`、`keil_proteus_design_validate`、`keil_proteus_library`、`keil_proteus_build`、`keil_proteus_verify` |
 
 ## MCP 服务器
 
-`mcp-server-keil/` 是独立 stdio MCP 服务器（`@modelcontextprotocol/sdk`），版本 **0.2.0**，共 **11 个工具**：`keil_build`、`keil_doctor`、`keil_pipeline_run`、`keil_proteus_status / inspect / run`、`keil_serial_status / open / read / send / close`。引擎逻辑复用上层 `../keil-core.mjs`、`../keil-pipeline.mjs`、`../keil-proteus-bridge.mjs`、`../keil-serial-monitor.mjs`，只有传输层与工具注册。`node verify/handshake.mjs` 真实 MCP 客户端握手 **12 项全 PASS**（详见 `mcp-server-keil/README.md`）。
+`mcp-server-keil/` 是独立 stdio MCP 服务器（`@modelcontextprotocol/sdk`），版本 **0.3.0**，共 **15 个工具**：`keil_build`、`keil_doctor`、`keil_pipeline_run`、`keil_proteus_status / inspect / run / build / verify / design_validate / library`、`keil_serial_status / open / read / send / close`。引擎逻辑复用上层 `../keil-core.mjs`、`../keil-pipeline.mjs`、`../keil-proteus-bridge.mjs`、`../keil-serial-monitor.mjs`，只有传输层与工具注册。`node verify/handshake.mjs` 真实 MCP 客户端握手 **13 项全 PASS**（详见 `mcp-server-keil/README.md`）。
 
 ## 虚拟 E2E 验收
 

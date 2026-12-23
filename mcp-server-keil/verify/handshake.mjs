@@ -24,9 +24,13 @@ const EXPECTED_TOOLS = [
   'keil_build',
   'keil_doctor',
   'keil_pipeline_run',
+  'keil_proteus_build',
+  'keil_proteus_design_validate',
   'keil_proteus_inspect',
+  'keil_proteus_library',
   'keil_proteus_run',
   'keil_proteus_status',
+  'keil_proteus_verify',
   'keil_serial_close',
   'keil_serial_open',
   'keil_serial_read',
@@ -68,7 +72,7 @@ console.log(`connected; server = ${JSON.stringify(client.getServerVersion())}`)
 const list = await client.listTools()
 const names = list.tools.map((tool) => tool.name).sort()
 check(
-  'tools/list returns all 11 tools',
+  'tools/list returns all 15 tools',
   names.join(',') === EXPECTED_TOOLS.join(','),
   names.join(','),
 )
@@ -81,6 +85,21 @@ check(
   JSON.stringify(Object.keys(schema.properties ?? {})),
 )
 check('keil_build inputSchema requires project', JSON.stringify(schema.required) === '["project"]', JSON.stringify(schema.required))
+
+const proteusBuildTool = list.tools.find((tool) => tool.name === 'keil_proteus_build')
+const proteusVerifyTool = list.tools.find((tool) => tool.name === 'keil_proteus_verify')
+const proteusLibraryTool = list.tools.find((tool) => tool.name === 'keil_proteus_library')
+check(
+  'proteus build/verify tools declare their required schemas',
+  JSON.stringify(proteusBuildTool?.inputSchema?.required) === '["design"]' &&
+    JSON.stringify(proteusVerifyTool?.inputSchema?.required) === '["project","design"]' &&
+    JSON.stringify(proteusLibraryTool?.inputSchema?.required) === '["action"]',
+  JSON.stringify({
+    build: proteusBuildTool?.inputSchema?.required,
+    verify: proteusVerifyTool?.inputSchema?.required,
+    library: proteusLibraryTool?.inputSchema?.required,
+  }),
+)
 
 const doctor = await client.callTool({ name: 'keil_doctor', arguments: {} })
 const doctorText = (doctor.content ?? []).map((block) => block.text ?? '').join('\n')

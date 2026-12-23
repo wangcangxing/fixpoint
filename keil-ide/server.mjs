@@ -82,7 +82,15 @@ import { createSerialMonitor, getSerialStatus } from '../keil-serial-monitor.mjs
 import { captureSerialWindow } from '../keil-serial-capture.mjs'
 import { createPipelineHistory } from '../keil-pipeline-history.mjs'
 import { discoverProteus } from '../keil-proteus.mjs'
-import { discoverProteusBridge, inspectProteusViaBridge, startProteusAuto } from '../keil-proteus-bridge.mjs'
+import {
+  buildProteusSchematicViaBridge,
+  discoverProteusBridge,
+  inspectProteusViaBridge,
+  libraryProteusViaBridge,
+  startProteusAuto,
+  validateProteusDesignViaBridge,
+  verifyProteusSchematicViaBridge,
+} from '../keil-proteus-bridge.mjs'
 import { createUpdaterManager, validateUpdaterFeedUrl } from '../keil-updater.mjs'
 import { runAgent } from '../keil-agent.mjs'
 import { buildCompletionContext } from '../keil-completion-context.mjs'
@@ -826,6 +834,57 @@ async function getPluginHost(settings) {
           if (!clean) return { ok: false, code: 'INVALID_INPUT', error: '需要提供 project（.pdsprj 路径）' }
           return inspectProteusViaBridge({ overrideDir: cfg.bridgeDir ?? '', project: clean })
         },
+        build: async ({ design, out, template, labelFallback, title, exe } = {}) => {
+          const cfg = latestSettings?.proteus ?? {}
+          const clean = String(design ?? '').trim()
+          if (!clean) return { ok: false, code: 'INVALID_INPUT', error: '需要提供 design（设计 JSON 路径）' }
+          return buildProteusSchematicViaBridge({
+            overrideDir: cfg.bridgeDir ?? '',
+            design: clean,
+            out: out ? String(out).trim() : undefined,
+            template: template ? String(template).trim() : undefined,
+            labelFallback: labelFallback === undefined ? true : Boolean(labelFallback),
+            title: title ? String(title).trim() : undefined,
+            exe: exe ? String(exe).trim() : undefined,
+          })
+        },
+        verify: async ({ project, design, template, workdir, exe } = {}) => {
+          const cfg = latestSettings?.proteus ?? {}
+          const cleanProject = String(project ?? '').trim()
+          const cleanDesign = String(design ?? '').trim()
+          if (!cleanProject) return { ok: false, code: 'INVALID_INPUT', error: '需要提供 project（.pdsprj 路径）' }
+          if (!cleanDesign) return { ok: false, code: 'INVALID_INPUT', error: '需要提供 design（设计 JSON 路径）' }
+          return verifyProteusSchematicViaBridge({
+            overrideDir: cfg.bridgeDir ?? '',
+            project: cleanProject,
+            design: cleanDesign,
+            template: template ? String(template).trim() : undefined,
+            workdir: workdir ? String(workdir).trim() : undefined,
+            exe: exe ? String(exe).trim() : undefined,
+          })
+        },
+        designValidate: async ({ design, exe } = {}) => {
+          const cfg = latestSettings?.proteus ?? {}
+          const clean = String(design ?? '').trim()
+          if (!clean) return { ok: false, code: 'INVALID_INPUT', error: '需要提供 design（设计 JSON 路径）' }
+          return validateProteusDesignViaBridge({
+            overrideDir: cfg.bridgeDir ?? '',
+            design: clean,
+            exe: exe ? String(exe).trim() : undefined,
+          })
+        },
+        library: async ({ action, query, device, library, limit, exe } = {}) => {
+          const cfg = latestSettings?.proteus ?? {}
+          return libraryProteusViaBridge({
+            overrideDir: cfg.bridgeDir ?? '',
+            action,
+            query,
+            device,
+            library,
+            limit,
+            exe: exe ? String(exe).trim() : undefined,
+          })
+        },
         run: async ({ project, firmware, mcu, seconds, log, netlist, screenshot, workdir, exe } = {}) => {
           const cfg = latestSettings?.proteus ?? {}
           const clean = String(project ?? '').trim()
@@ -1491,6 +1550,8 @@ const AUTO_APPROVE_TOOLS = new Set([
   'keil_serial_read',
   'keil_proteus_status',
   'keil_proteus_inspect',
+  'keil_proteus_design_validate',
+  'keil_proteus_library',
 ])
 const pendingToolApprovals = new Map()
 const MAX_TOOL_TURNS = 6

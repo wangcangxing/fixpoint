@@ -78,6 +78,313 @@ export function buildProteusAutoArgs({
   return args;
 }
 
+/** Build argv for `proteus-bridge build` (design JSON -> .pdsprj, offline; pure function). */
+export function buildProteusBuildArgs({
+  cliPath,
+  design,
+  out,
+  template,
+  labelFallback = true,
+  title,
+  exe,
+}) {
+  const args = [cliPath, 'build', String(design ?? '')];
+  if (out) args.push('-o', String(out));
+  if (template) args.push('--template', String(template));
+  if (labelFallback === false) args.push('--no-label-fallback');
+  if (title) args.push('--title', String(title));
+  if (exe) args.push('--exe', String(exe));
+  args.push('--json');
+  return args;
+}
+
+/** Build argv for `proteus-bridge verify` (real Proteus SDF connectivity check; pure function). */
+export function buildProteusVerifyArgs({
+  cliPath,
+  project,
+  design,
+  template,
+  workdir,
+  exe,
+}) {
+  const args = [cliPath, 'verify', String(project ?? ''), '--design', String(design ?? '')];
+  if (template) args.push('--template', String(template));
+  if (workdir) args.push('--workdir', String(workdir));
+  if (exe) args.push('--exe', String(exe));
+  args.push('--json');
+  return args;
+}
+
+/** Build argv for `proteus-bridge design validate` (offline; pure function). */
+export function buildProteusDesignValidateArgs({ cliPath, design, exe }) {
+  const args = [cliPath, 'design', 'validate', String(design ?? '')];
+  if (exe) args.push('--exe', String(exe));
+  args.push('--json');
+  return args;
+}
+
+/** Build argv for `proteus-bridge library search|pins` (offline catalogue query; pure function). */
+export function buildProteusLibraryArgs({
+  cliPath,
+  action,
+  query,
+  device,
+  library,
+  limit,
+  exe,
+}) {
+  const args = [cliPath, 'library', String(action ?? '')];
+  if (action === 'pins') {
+    args.push(String(device ?? ''));
+    if (library) args.push('--library', String(library));
+  } else {
+    args.push(String(query ?? ''));
+    if (limit !== undefined && limit !== null && Number.isFinite(Number(limit))) {
+      args.push('--limit', String(Number(limit)));
+    }
+  }
+  if (exe) args.push('--exe', String(exe));
+  args.push('--json');
+  return args;
+}
+
+function parseJsonOutput(text) {
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // fall through to the last JSON-looking line
+  }
+  const lines = trimmed.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (!lines[i].startsWith('{')) continue;
+    try {
+      return JSON.parse(lines[i]);
+    } catch {
+      // keep scanning
+    }
+  }
+  return null;
+}
+
+function makeTimeoutSignal(timeoutMs, signal) {
+  if (signal) return signal;
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  return undefined;
+}
+
+/**
+ * Shared CLI runner for the offline/online schematic commands. `verify` exits 1
+ * when the project compiles but connectivity mismatches — its stdout still holds
+ * a complete `{ ok:false, comparison }` report, so `acceptNegativeResult` returns
+ * that instead of collapsing it into a generic failure.
+ */
+async function callSchematicCli({
+  overrideDir = '',
+  buildArgs,
+  run,
+  signal,
+  timeoutMs = 120000,
+  acceptNegativeResult = false,
+  failureCode,
+} = {}) {
+  const resolved = resolveProteusBridgeRoot(overrideDir);
+  if (!resolved) {
+    return {
+      ok: false,
+      code: 'BRIDGE_UNAVAILABLE',
+      error: '未找到 proteus-bridge 工程（请检查同级目录或设置 PROTEUS_BRIDGE_DIR）',
+    };
+  }
+  const runner = run ?? makeNodeRunner();
+  const cliArgs = buildArgs(resolved.cliPath);
+  const args = [process.execPath, ...cliArgs];
+  const res = await runner(args, {
+    graceMs: timeoutMs,
+    signal: makeTimeoutSignal(timeoutMs, signal),
+  }).catch((err) => ({
+    exitCode: -1,
+    stdout: '',
+    stderr: err?.message || String(err),
+  }));
+  const parsed = parseJsonOutput(res?.stdout);
+  const exitCode = res?.exitCode ?? -1;
+
+  if (parsed && typeof parsed === 'object') {
+    if (exitCode === 0 && parsed.ok !== false) {
+      return { ...parsed, ok: true, linked: true, root: resolved.root };
+    }
+    if (acceptNegativeResult && parsed.ok === false) {
+      return { ...parsed, ok: false, linked: true, root: resolved.root };
+    }
+    if (parsed.error) {
+      return { ok: false, code: failureCode, error: String(parsed.error), linked: true, root: resolved.root };
+    }
+    if (exitCode === 0) {
+      return { ...parsed, ok: parsed.ok !== false, linked: true, root: resolved.root };
+    }
+  }
+  if (exitCode === 0 && !parsed) {
+    return {
+      ok: false,
+      code: 'INVALID_OUTPUT',
+      error: `proteus-bridge ${cliArgs[1] || 'CLI'} 输出不是合法 JSON`,
+    };
+  }
+  return {
+    ok: false,
+    code: failureCode,
+    error: parseBridgeError(res?.stdout ?? '', res?.stderr ?? '', exitCode),
+  };
+}
+
+/**
+ * Offline schematic compiler: design JSON (parts/nets/terminals) -> placed and
+ * A*-routed `.pdsprj`. Never launches Proteus or modifies the installation.
+ */
+export async function buildProteusSchematicViaBridge({
+  overrideDir = '',
+  design,
+  out,
+  template,
+  labelFallback,
+  title,
+  exe,
+  run,
+  signal,
+} = {}) {
+  const cleanDesign = String(design ?? '').trim();
+  if (!cleanDesign) {
+    return { ok: false, code: 'INVALID_INPUT', error: '需要提供 design（设计 JSON 路径）' };
+  }
+  return callSchematicCli({
+    overrideDir,
+    run,
+    signal,
+    timeoutMs: 180000,
+    failureCode: 'BUILD_FAILED',
+    buildArgs: (cliPath) => buildProteusBuildArgs({
+      cliPath,
+      design: cleanDesign,
+      out: out ? String(out).trim() : undefined,
+      template: template ? String(template).trim() : undefined,
+      labelFallback: labelFallback === undefined ? true : Boolean(labelFallback),
+      title: title ? String(title).trim() : undefined,
+      exe: exe ? String(exe).trim() : undefined,
+    }),
+  });
+}
+
+/**
+ * Real-Proteus verification: isolated hidden instance opens a project copy,
+ * exports its native SDF netlist and compares connectivity with the design.
+ * A connectivity mismatch returns `{ ok:false, comparison, ... }` (not an error).
+ */
+export async function verifyProteusSchematicViaBridge({
+  overrideDir = '',
+  project,
+  design,
+  template,
+  workdir,
+  exe,
+  run,
+  signal,
+} = {}) {
+  const cleanProject = String(project ?? '').trim();
+  const cleanDesign = String(design ?? '').trim();
+  if (!cleanProject) {
+    return { ok: false, code: 'INVALID_INPUT', error: '需要提供 project（.pdsprj 路径）' };
+  }
+  if (!cleanDesign) {
+    return { ok: false, code: 'INVALID_INPUT', error: '需要提供 design（设计 JSON 路径）' };
+  }
+  return callSchematicCli({
+    overrideDir,
+    run,
+    signal,
+    timeoutMs: 300000,
+    acceptNegativeResult: true,
+    failureCode: 'VERIFY_FAILED',
+    buildArgs: (cliPath) => buildProteusVerifyArgs({
+      cliPath,
+      project: cleanProject,
+      design: cleanDesign,
+      template: template ? String(template).trim() : undefined,
+      workdir: workdir ? String(workdir).trim() : undefined,
+      exe: exe ? String(exe).trim() : undefined,
+    }),
+  });
+}
+
+/** Offline validation of a design JSON against installed symbol pins. */
+export async function validateProteusDesignViaBridge({
+  overrideDir = '',
+  design,
+  exe,
+  run,
+  signal,
+} = {}) {
+  const cleanDesign = String(design ?? '').trim();
+  if (!cleanDesign) {
+    return { ok: false, code: 'INVALID_INPUT', error: '需要提供 design（设计 JSON 路径）' };
+  }
+  return callSchematicCli({
+    overrideDir,
+    run,
+    signal,
+    timeoutMs: 120000,
+    failureCode: 'VALIDATE_FAILED',
+    buildArgs: (cliPath) => buildProteusDesignValidateArgs({
+      cliPath,
+      design: cleanDesign,
+      exe: exe ? String(exe).trim() : undefined,
+    }),
+  });
+}
+
+/** Query the locally installed Proteus device catalogue (`search` or `pins`). */
+export async function libraryProteusViaBridge({
+  overrideDir = '',
+  action,
+  query,
+  device,
+  library,
+  limit,
+  exe,
+  run,
+  signal,
+} = {}) {
+  const cleanAction = String(action ?? '').trim();
+  if (cleanAction !== 'search' && cleanAction !== 'pins') {
+    return { ok: false, code: 'INVALID_INPUT', error: 'action 必须是 search 或 pins' };
+  }
+  if (cleanAction === 'search' && !String(query ?? '').trim()) {
+    return { ok: false, code: 'INVALID_INPUT', error: 'library search 需要提供 query' };
+  }
+  if (cleanAction === 'pins' && !String(device ?? '').trim()) {
+    return { ok: false, code: 'INVALID_INPUT', error: 'library pins 需要提供 device' };
+  }
+  return callSchematicCli({
+    overrideDir,
+    run,
+    signal,
+    timeoutMs: 120000,
+    failureCode: 'LIBRARY_FAILED',
+    buildArgs: (cliPath) => buildProteusLibraryArgs({
+      cliPath,
+      action: cleanAction,
+      query: query ? String(query).trim() : undefined,
+      device: device ? String(device).trim() : undefined,
+      library: library ? String(library).trim() : undefined,
+      limit,
+      exe: exe ? String(exe).trim() : undefined,
+    }),
+  });
+}
+
 function findLocalPython(run) {
   if (!run) return Promise.resolve('');
   const candidates = [];

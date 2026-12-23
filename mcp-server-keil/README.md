@@ -1,10 +1,10 @@
 # keil-c51-mcp-server
 
-一个 **标准 MCP 服务器**（stdio transport），把 Keil C51 / uVision 编译、Build→Flash→Verify 闭环流水线、Proteus 仿真桥与串口监视能力暴露给任何 MCP 客户端。当前版本 **0.2.0**，共 **11 个工具**。
+一个 **标准 MCP 服务器**（stdio transport），把 Keil C51 / uVision 编译、Build→Flash→Verify 闭环流水线、Proteus 仿真桥与串口监视能力暴露给任何 MCP 客户端。当前版本 **0.3.0**，共 **15 个工具**。
 
 Keil 相关逻辑**不在这个包里**：它来自同工作区的 `../keil-core.mjs`、`../keil-pipeline.mjs`、`../keil-proteus-bridge.mjs`、`../keil-serial-monitor.mjs`，与主应用插件共用同一份实现（避免两份实现漂移）。这里只有传输层与工具注册。
 
-## 工具（11 个）
+## 工具（15 个）
 
 | 工具 | 作用与关键参数 |
 |---|---|
@@ -13,6 +13,10 @@ Keil 相关逻辑**不在这个包里**：它来自同工作区的 `../keil-core
 | `keil_pipeline_run` | 闭环流水线：工程检查 → 可选 UV4 编译 → hex 产物校验 → 烧录（或 dry-run 预览）→ 回读校验 → 可选 Proteus 仿真与网表分析。入参：`project?`、`filePath?`、`mode?`（空则默认 `c51`）、`port?`、`baud?`、`dryRun?`（**默认 `true`**）、`skipBuild?`（默认 `false`）、`verify?`（默认 `true`，dry-run 自动跳过）、`simulate?`（默认 `true`，dry-run 下除非显式 `true` 否则跳过）、`proteus?`（`.pdsprj`）、`proteusSeconds?`（默认 `3`，范围 0..300）。返回 `reportMarkdown` 报告正文 + 末尾单行 JSON 摘要（`ok`/`dryRun`/`mode`/各阶段状态）；阶段失败仍是正常文本返回，只有抛异常才是 `isError`。 |
 | `keil_proteus_status` | 无参、只读：调用 `discoverProteusBridge`，返回 `linked`、`root`、`cliPath`、`pdsAvailable`、`pdsPath`、`python` 等 JSON。 |
 | `keil_proteus_inspect` | `{ project }`：离线读取 `.pdsprj`（ZIP）元数据、固件工程、MCU、时钟等；不启动 Proteus、不改文件。失败返回 `isError: true` 且文本为含 `error` 的 JSON。 |
+| `keil_proteus_design_validate` | `{ design, exe? }`：离线校验设计 JSON（`proteus811.design.v1`）的未知位号、孤立引脚、一脚多网、重名网络；不启动 Proteus、不写文件。 |
+| `keil_proteus_library` | `{ action: "search" \| "pins", query? / device?, library?, limit?, exe? }`：离线查询本机 Proteus 器件库——`search` 按关键词返回器件名与库名，`pins` 返回真实引脚名（写设计前先确认引脚）。 |
+| `keil_proteus_build` | `{ design, out?, template?, title?, labelFallback?, exe? }`：离线把设计 JSON 编译为真实 `.pdsprj`（按符号真实外框自动摆放 + A* 布线：导线/干线/标签），不启动 Proteus；返回统计、逐网络报告与保留电源名警告。 |
+| `keil_proteus_verify` | `{ project, design, template?, workdir?, exe? }`：在隔离隐藏的 Proteus 实例打开工程副本，导出原生 SDF 网表并与设计逻辑网表按连通性比对（器件、逐网络引脚闭包、短路/开路）；不一致时返回 `isError: true` 且文本含完整 `comparison` JSON。 |
 | `keil_proteus_run` | `{ project, firmware?, seconds?（默认 3，0..300）, mcu?（默认 U1）, exe? }`：在隔离隐藏的 Proteus 实例上仿真（工程副本，不触碰桌面与原始工程），可绑定 firmware。先校验 `project` 与（若提供）`firmware` 存在，不存在直接 `isError`。返回 JSON：`ok`、`firmware`（`applied`/`in_netlist`）、`simulation`、`log`（总行数 + 前 20 行）、`errors`、`warnings`；失败为 `isError`。 |
 | `keil_serial_status` | 无参、只读：返回 `ports`、`connected`、`port`、`baudRate`、`friendlyMessage` 等 JSON（不打开串口）。 |
 | `keil_serial_open` | `{ port, baudRate?（默认 115200，300..921600） }`：通过 PowerShell/.NET `SerialPort` 子进程真实打开 COM 口，返回连接状态；端口名非法或已占用时报错。 |
@@ -25,7 +29,7 @@ Keil 相关逻辑**不在这个包里**：它来自同工作区的 `../keil-core
 ## 安全默认与边界
 
 - **`keil_pipeline_run` 默认 `dryRun: true`**：只做工程检查、产物校验与烧录命令预览，**绝不写硬件**；只有显式传 `dryRun: false` 才会真实烧录。dry-run 下 `verify` 自动跳过；`simulate` 在 dry-run 下除非显式 `simulate: true`，否则跳过。
-- **真实 Proteus 启动**：`keil_proteus_run` 在 bridge 与 PDS.EXE 可用时会启动隐藏的隔离 Proteus 实例；`keil_proteus_status` / `keil_proteus_inspect` 为只读，不启动 Proteus。
+- **真实 Proteus 启动**：`keil_proteus_run` 与 `keil_proteus_verify` 在 bridge 与 PDS.EXE 可用时会启动隐藏的隔离 Proteus 实例（只操作工程副本）；`keil_proteus_status` / `keil_proteus_inspect` / `keil_proteus_design_validate` / `keil_proteus_library` 为只读、不启动 Proteus；`keil_proteus_build` 会写出 `.pdsprj` 但不启动 Proteus。
 - **真实串口访问**：`keil_serial_open` / `keil_serial_send` 会真实打开并写 COM 口，仅在用户明确要求时调用；`keil_serial_status` / `keil_serial_read` 只读，不打开串口。串口实现依赖 Windows PowerShell/.NET `System.IO.Ports`。
 - 服务器本身不修改任何工程源文件；除上述显式操作外无其他副作用。
 
@@ -47,7 +51,7 @@ node verify/handshake.mjs ["D:\path\to\project.uvproj"]
 
 验证器是一个**真实的 MCP 客户端**（官方 SDK，通过**真实 stdio 管道**与服务器握手：`initialize` → `tools/list` → `tools/call`），检查：
 
-- `tools/list` 返回全部 11 个工具（排序后与预期数组完全一致）；`keil_build` 的 `inputSchema` 声明与必填字段正确；
+- `tools/list` 返回全部 15 个工具（排序后与预期数组完全一致）；`keil_build` 与 `keil_proteus_build / verify / library` 的 `inputSchema` 声明与必填字段正确；
 - `keil_doctor` 能解析 UV4.exe 并报告 C51 版本；
 - `keil_proteus_status` 返回含布尔 `linked` 字段的 JSON；
 - `keil_serial_status` 返回含 `ports` / `friendlyMessage` 的 JSON（不依赖有硬件）；
@@ -57,9 +61,9 @@ node verify/handshake.mjs ["D:\path\to\project.uvproj"]
 
 ### 验证记录（2026-12-22）
 
-执行 `node verify/handshake.mjs`（未传工程参数），结果：**12 项检查全部 PASS，`ALL CHECKS PASSED`**（退出码 0）。服务器握手版本 `{"name":"keil-c51","version":"0.2.0"}`。要点：
+执行 `node verify/handshake.mjs`（未传工程参数），结果：**13 项检查全部 PASS，`ALL CHECKS PASSED`**（退出码 0）。服务器握手版本 `{"name":"keil-c51","version":"0.3.0"}`。要点：
 
-- `tools/list` 返回全部 11 个工具名（排序后与预期数组完全一致）；`keil_build` 的 `inputSchema` 声明 `project/mode/target` 且必填仅 `project`；
+- `tools/list` 返回全部 15 个工具名（排序后与预期数组完全一致）；`keil_build` 的 `inputSchema` 声明 `project/mode/target` 且必填仅 `project`；`keil_proteus_build / verify / library` 必填字段分别为 `design`、`project+design`、`action`；
 - `keil_doctor`：`UV4.exe: E:\qrs\software\UV4\UV4.exe (via registry)`，`C51 install: E:\qrs\software\C51  version: V9.57`；
 - `keil_proteus_status`：返回 JSON，`linked: true`、`root: D:\program\proteus-bridge`、`pdsAvailable: true`、`python: "python"`；
 - `keil_serial_status`：只读返回 JSON，检测到 6 个串口（COM1/COM5..COM9）、`connected: false`、`friendlyMessage` 正常；
@@ -90,5 +94,5 @@ env:     { KEIL_UV4_PATH: "E:/qrs/software/UV4/UV4.exe" }   # 可选，缺省走
 ## 已知边界
 
 - 只测过 C51（`.uvproj`）；MDK/ARM、`.uvprojx`、`-f` 烧录、`-d` 调试、UVSOCK 均**未测**。
-- 握手测试**不**调用真实硬件：不烧录、不打开真实串口、不启动真实 Proteus 仿真；`keil_pipeline_run` 仅覆盖 dry-run 路径，`keil_proteus_run` 仅覆盖参数校验与 bridge 缺失路径（真实仿真、真实烧录与回读、真实串口打开/收发的行为未在本轮握手测试中验证）。
+- 握手测试**不**调用真实硬件：不烧录、不打开真实串口、不启动真实 Proteus 仿真；`keil_pipeline_run` 仅覆盖 dry-run 路径，`keil_proteus_run` 仅覆盖参数校验与 bridge 缺失路径（真实仿真、真实烧录与回读、真实串口打开/收发的行为未在本轮握手测试中验证）；`keil_proteus_build` / `verify` 的真实 Proteus 闭环由 `keil-ai-loop` 侧测试与手工验证覆盖。
 - `keil_proteus_run` 的 `firmware` 为可选；若提供则必须存在。未提供时桥接 CLI 仅在不绑定固件的情况下运行仿真（不自动推导 Keil 工程 hex）。

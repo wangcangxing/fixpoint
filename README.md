@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | [universal-flasher](https://github.com/wangcangxing/universal-flasher) | 独立仓库 | 多芯片烧录与串口监视器（6 种模式：`c51 / stm32-swd / stm32-isp / esp / wch / avr`，含 CLI 与 10 工具 MCP） |
 | [proteus-bridge](https://github.com/wangcangxing/proteus-bridge) | 独立仓库 | Proteus `.pdsprj` 解析、网表检查与隔离仿真自动化桥接（CLI + MCP） |
-| [mcp-server-keil](./mcp-server-keil/) | 本仓库内置（`v0.2.0`） | 面向 Claude / Cursor / Antigravity 等外部客户端的 11 工具 stdio MCP 服务器 |
+| [mcp-server-keil](./mcp-server-keil/) | 本仓库内置（`v0.3.0`） | 面向 Claude / Cursor / Antigravity 等外部客户端的 15 工具 stdio MCP 服务器 |
 
 > 本机可选 BYOK 外部工具（不随安装包分发）：Keil C51（`UV4.exe` / `UV4.cdb` / `UVSC64.dll`）、SDCC、stcgal、Proteus 8 Professional。
 
@@ -41,9 +41,9 @@
 - **Token 用量与花费**：分角色计量、有符号增量、按价格表估算
 - **闭环流水线**：`inspect → build（UV4）→ artifact（hex 大小/SHA-256）→ flash（universal-flasher）→ 串口采集 → 回读校验（不一致时用 BL51 `.m51`/`.map` 定位到函数/变量符号与偏移）→ Proteus 虚拟仿真与 SDF 网表分析`，默认 dry-run，真实写硬件需人工触发；运行历史落盘可查（见下）
 - **多模式烧录与回读**：通过同级仓库 [universal-flasher](https://github.com/wangcangxing/universal-flasher) 的 CLI 支持 6 种模式（`c51 / stm32-swd / stm32-isp / esp / wch / avr`），其中 `stm32-swd / stm32-isp / esp / avr` 支持回读校验；STC 8051 仍保留本机 stcgal 专用烧录弹层。烧录弹窗支持**按通道动态联动**（SWD 探针与基址、WCH USB/串口传输方式、ESP/AVR 独立安全提示与默认波特率）及按通道判定的串口占用互斥锁
-- **串口监视与 Proteus 仿真**：串口开关/读取/发送/状态（真 COM 口）；通过同级仓库 [proteus-bridge](https://github.com/wangcangxing/proteus-bridge) 在隔离隐藏的 Proteus 实例上跑 `.pdsprj` 仿真、绑定固件、导出 Simulation Log 与 SDF 网表并分析（单节点网络、重复节点、未接入器件、MCU 引脚）
-- **插件系统（DSH / Cordis 风格）**：插件 = 带 `name / inject / Config / apply` 的 ESM 模块，通过 `ctx.tools.register` 注册统一工具；内置 **10 个插件共 27 个工具**（编译器、C51 lint、内存映射、定时器、SFR 速查、流水线、工作区文件读写、UVSOCK 调试、串口、Proteus），`GET /api/plugins` / `/api/tools`，`POST /api/tools/call`；配置声明与校验、禁用与错误回滚、外部插件 opt-in（见下）
-- **MCP 出口**：独立的 `mcp-server-keil/`（stdio MCP，v0.2.0，11 个工具）暴露编译、流水线、Proteus 与串口能力，与主应用共用同一份引擎实现
+- **串口监视与 Proteus 仿真**：串口开关/读取/发送/状态（真 COM 口）；通过同级仓库 [proteus-bridge](https://github.com/wangcangxing/proteus-bridge) 在隔离隐藏的 Proteus 实例上跑 `.pdsprj` 仿真、绑定固件、导出 Simulation Log 与 SDF 网表并分析（单节点网络、重复节点、未接入器件、MCU 引脚）；并支持**自动摆放元器件与自动布线**：把电路设计 JSON（schema `proteus811.design.v1`：parts / nets / terminals）离线编译为真实 `.pdsprj`（按符号真实外框摆放 + A* 迷宫布线：导线/干线/标签），再用真实 Proteus 导出 SDF 网表按连通性校验（短路 / 开路 / 缺引脚）
+- **插件系统（DSH / Cordis 风格）**：插件 = 带 `name / inject / Config / apply` 的 ESM 模块，通过 `ctx.tools.register` 注册统一工具；内置 **10 个插件共 31 个工具**（编译器、C51 lint、内存映射、定时器、SFR 速查、流水线、工作区文件读写、UVSOCK 调试、串口、Proteus），`GET /api/plugins` / `/api/tools`，`POST /api/tools/call`；配置声明与校验、禁用与错误回滚、外部插件 opt-in（见下）
+- **MCP 出口**：独立的 `mcp-server-keil/`（stdio MCP，v0.3.0，15 个工具）暴露编译、流水线、Proteus 仿真与原理图编译、串口能力，与主应用共用同一份引擎实现
 - **备份**：写文件前自动备份，备份目录可自定义（允许放在工程之外）
 
 ## 插件系统（DSH / Cordis 风格）
@@ -75,7 +75,7 @@ export function apply(ctx, config) {     // 同步 apply
 - **停用**：`settings.plugins.disabled: ["keil-pipeline"]`。
 - **外部插件默认关闭**：`settings.plugins.loadExternal: true` 时才加载 `~/.keil-ai/plugins/*.mjs`（及 `plugins.dirs`）；**不会自动扫描工程目录**（打开别人的 `.uvproj` 不应执行任意 JS）。
 - **HTTP 接口**：`GET /api/plugins`（插件状态、配置值、`configSchema`、工具目录）、`GET /api/tools?plugin=`、`POST /api/tools/call` `{ "name": "keil_lint_c51", "args": { "source": "..." } }`。改 `settings.plugins` 后下一次请求自动重建宿主。
-- **内置插件**（`keil-builtin-plugins.mjs`，10 个插件 / 27 个工具）：`keil-build`（`keil_build` / `keil_doctor`）、`keil-c51-lint`（`keil_lint_c51`）、`keil-memory-map`（`keil_memory_map`）、`keil-timer-calc`（`keil_timer_calc`）、`keil-sfr-lookup`（`keil_sfr_lookup`）、`keil-pipeline`（`keil_pipeline_run` / `keil_pipeline_history`）、`keil-workspace`（`keil_read_file` / `keil_write_file` / `keil_patch_file` / `keil_grep`）、`keil-debug`（7 个 UVSOCK 调试工具）、`keil-serial`（`keil_serial_status` / `keil_serial_open` / `keil_serial_read` / `keil_serial_send` / `keil_serial_close`）、`keil-proteus`（`keil_proteus_status` / `keil_proteus_inspect` / `keil_proteus_run`）。`keil-build` 与 `dsh-plugin-keil`、`mcp-server-keil` 同名同契约；devtools 弹窗的「插件与工具 → 查看」直接展示宿主目录。
+- **内置插件**（`keil-builtin-plugins.mjs`，10 个插件 / 31 个工具）：`keil-build`（`keil_build` / `keil_doctor`）、`keil-c51-lint`（`keil_lint_c51`）、`keil-memory-map`（`keil_memory_map`）、`keil-timer-calc`（`keil_timer_calc`）、`keil-sfr-lookup`（`keil_sfr_lookup`）、`keil-pipeline`（`keil_pipeline_run` / `keil_pipeline_history`）、`keil-workspace`（`keil_read_file` / `keil_write_file` / `keil_patch_file` / `keil_grep`）、`keil-debug`（7 个 UVSOCK 调试工具）、`keil-serial`（`keil_serial_status` / `keil_serial_open` / `keil_serial_read` / `keil_serial_send` / `keil_serial_close`）、`keil-proteus`（`keil_proteus_status` / `keil_proteus_inspect` / `keil_proteus_run` / `keil_proteus_design_validate` / `keil_proteus_library` / `keil_proteus_build` / `keil_proteus_verify`）。`keil-build` 与 `dsh-plugin-keil`、`mcp-server-keil` 同名同契约；devtools 弹窗的「插件与工具 → 查看」直接展示宿主目录。
 - **打包注意**：新增共享模块必须加入 `tools/package.mjs` 的 `ENGINES`（`keil-plugin-host.mjs`、`keil-builtin-plugins.mjs` 以及本轮新增的 `keil-symbol-locate.mjs`、`keil-serial-capture.mjs`、`keil-netlist-analyze.mjs`、`keil-pipeline-history.mjs`、`keil-pipeline-loop.mjs` 均已加入，当前 `engines=43`）。
 
 ## 闭环流水线与硬件桥接
@@ -101,7 +101,11 @@ export function apply(ctx, config) {     // 同步 apply
   - **`esp` / `avr`**：显示串口、波特率与通道专属 3.3V / BOOT+EN / 供电电压安全提示；未手动修改波特率时，`esp` 自动补充并默认 `460800`（提供 `921600` 选项）并显示可选基址（`#flash-address`，占位 `0x0 (App 常用 0x10000)`），`avr` 默认 `115200` 并提示老款 Arduino Nano Bootloader 需选择 `57600`。
   - **`stm32-isp` / `c51` / `stc-native`**：显示对应 3.3V / `BOOT0=1` / 冷启动断电上电安全提示；`stm32-isp` 与 `c51` 默认波特率 `115200`，`stc-native` 独享协议（`#flash-protocol`）与 DTR 自动复位（`#flash-autoreset`）并在未记住波特率时回退 `115200`。
   - **结构与路由验证**：`keil-ide/verify/universal-flasher-unit.mjs` 包含 `index.html` DOM/div 平衡（`147/147`）与 `app.js` 动态联动、载荷字段、回落波特率结构断言；`keil-ide/verify/pipeline-unit.mjs` 验证 `modeUsesSerial` 对 `wch` `serial` 的 409 拦截与 `stm32-swd` / `wch` `usb` 绕过串口占用锁逻辑。
-- [proteus-bridge](https://github.com/wangcangxing/proteus-bridge)（`D:/program/proteus-bridge`）：`node src/cli.mjs inspect|auto --json`；真实 `.pdsprj` 是 ZIP 容器，先按文件头 `PK\x03\x04` 分流（旧 XML 工程才回退旧解析）。
+- [proteus-bridge](https://github.com/wangcangxing/proteus-bridge)（`D:/program/proteus-bridge`）：`node src/cli.mjs inspect|auto|build|verify|design validate|library --json`；真实 `.pdsprj` 是 ZIP 容器，先按文件头 `PK\x03\x04` 分流（旧 XML 工程才回退旧解析）。
+- **Proteus 原理图编译与校验**（`keil-proteus-bridge.mjs` 新增 `buildProteusSchematicViaBridge` / `verifyProteusSchematicViaBridge` / `validateProteusDesignViaBridge` / `libraryProteusViaBridge`）：
+  - 推荐流程：`keil_proteus_library` 查器件与真实引脚名 → 写设计 JSON（`proteus811.design.v1`）→ `keil_proteus_design_validate` 离线校验 → `keil_proteus_build` 生成 `.pdsprj`（自动摆放 + A* 布线，不启动 Proteus）→ `keil_proteus_verify` 用真实 Proteus 导出 SDF 网表按连通性比对 → `keil_proteus_run` 仿真。
+  - `build` / `verify` 写工程与启动 Proteus，**需要用户审批**；`design_validate` / `library` 只读离线，自动批准。
+  - `verify` 连通性不一致时 CLI 退出码为 1，桥接层仍保留完整 `{ ok: false, comparison }` 报告（不会被折叠成通用错误）。
 - **自动发现顺序**：显式配置 / 环境变量（`UNIVERSAL_FLASHER_DIR` / `PROTEUS_BRIDGE_DIR`）→ 同级 `../universal-flasher` / `../proteus-bridge` → 打包目录 → `D:\program\...`。
 
 **HTTP 路由**：`POST /api/pipeline/run`（JSON；带 `Accept: text/event-stream` 走 SSE。参数含 `mode`、`port`、`baud`、`dryRun`、`skipBuild`、`verify`、`serialCapture`、`serialPort`、`serialBaud`、`serialDurationMs`、`serialMaxLines`、`proteus`、`proteusSeconds`、`simulate` 等）；执行完成后自动保存历史并把 `runId` 写进结果。`GET /api/pipeline/runs?limit=`（列表）、`GET /api/pipeline/runs/<id>`（单条完整记录）。`POST /api/proteus/run`；`GET /api/proteus/status` 额外返回 `bridge` 信息；`POST /api/proteus/inspect` 对真实 ZIP 工程走 bridge。
@@ -110,7 +114,7 @@ export function apply(ctx, config) {     // 同步 apply
 
 **自愈循环库**（`keil-pipeline-loop.mjs`，不含 AI，供上层 agent/调用方接入）：`summarizePipelineFailure(report)` 生成失败诊断摘要（失败阶段、首个失败、可复现 `signature`、verify 的 `firstMismatch` + 符号位置）；`runPipelineWithRepair({ runPipeline, repair, maxAttempts = 3, signal, onEvent })` 有界重试（`maxAttempts` 夹在 1..5），注入 repair 回调，停止原因枚举 `passed | cancelled | repeated-failure | max-attempts | no-progress | repair-error`。
 
-**MCP 服务器**（`mcp-server-keil/`，独立 stdio MCP，`@modelcontextprotocol/sdk`）：版本 **0.2.0**，共 **11 个工具**：`keil_build`、`keil_doctor`、`keil_pipeline_run`、`keil_proteus_status / inspect / run`、`keil_serial_status / open / read / send / close`。`node verify/handshake.mjs` 用真实 MCP 客户端握手，12 项全 PASS（详见 `mcp-server-keil/README.md`）。
+**MCP 服务器**（`mcp-server-keil/`，独立 stdio MCP，`@modelcontextprotocol/sdk`）：版本 **0.3.0**，共 **15 个工具**：`keil_build`、`keil_doctor`、`keil_pipeline_run`、`keil_proteus_status / inspect / run / build / verify / design_validate / library`、`keil_serial_status / open / read / send / close`。`node verify/handshake.mjs` 用真实 MCP 客户端握手，13 项全 PASS（详见 `mcp-server-keil/README.md`）。
 
 ## 目录结构
 
@@ -121,7 +125,7 @@ keil-ide/            桌面应用（Electron 壳 + HTTP 宿主 + 前端）
   skills/            内置技能
   prompts.json       内置预设提示词（种子）
   verify/            验收脚本（可与真实工具链联动；截图不入库）
-mcp-server-keil/     独立 stdio MCP 服务器（v0.2.0，11 个工具）＋ verify/handshake.mjs
+mcp-server-keil/     独立 stdio MCP 服务器（v0.3.0，15 个工具）＋ verify/handshake.mjs
 dsh-plugin-keil/     DSH 插件桥
 keil-*.mjs           与界面无关的引擎模块（编译/符号/补全/流水线/桥接/串口/网表/自愈循环/插件宿主…）
 tools/               打包、图标、安装包构建脚本、run-checks.mjs、e2e-virtual.mjs

@@ -1007,7 +1007,7 @@ const serialPlugin = {
 
 const proteusPlugin = {
   name: 'keil-proteus',
-  description: 'Proteus virtual simulation (proteus-bridge): offline .pdsprj inspection and isolated-instance simulation with firmware binding, Simulation Log and SDF netlist feedback.',
+  description: 'Proteus virtual simulation and schematic compiler (proteus-bridge): offline .pdsprj inspection, isolated-instance simulation with firmware binding and SDF netlist feedback, plus design JSON -> auto-placed/A*-routed .pdsprj build and SDF connectivity verify.',
   inject: ['tools'],
   Config: {},
   apply(ctx) {
@@ -1063,6 +1063,77 @@ const proteusPlugin = {
         additionalProperties: false,
       },
       execute: guard('run'),
+    })
+
+    ctx.tools.register({
+      name: 'keil_proteus_design_validate',
+      description: 'Validate a circuit design JSON offline (schema proteus811.design.v1: parts / nets / terminals): unknown refs, isolated pins, one pin on multiple nets, duplicate net names. Read-only: does not launch Proteus or write files.',
+      parameters: {
+        type: 'object',
+        properties: {
+          design: { type: 'string', description: 'Path to the design JSON (schema proteus811.design.v1).' },
+          exe: { type: 'string', description: 'Optional explicit PDS.EXE path (only used to locate the device library).' },
+        },
+        required: ['design'],
+        additionalProperties: false,
+      },
+      execute: guard('designValidate'),
+    })
+
+    ctx.tools.register({
+      name: 'keil_proteus_library',
+      description: 'Query the locally installed Proteus device catalogue offline (read-only): action=search finds devices by keyword (name + library); action=pins reads the real pin names of a device — use it before writing a design JSON so pin numbers/names are not guessed.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['search', 'pins'], description: 'search = find devices by keyword; pins = read real pin names of one device.' },
+          query: { type: 'string', description: 'action=search: keyword to search for.' },
+          device: { type: 'string', description: 'action=pins: device name (e.g. RES, BUTTON, 80C51).' },
+          library: { type: 'string', description: 'Optional library name when the same device exists in several libraries.' },
+          limit: { type: 'number', minimum: 1, maximum: 200, description: 'action=search: maximum results (default 40).' },
+          exe: { type: 'string', description: 'Optional explicit PDS.EXE path (only used to locate the device library).' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      execute: guard('library'),
+    })
+
+    ctx.tools.register({
+      name: 'keil_proteus_build',
+      description: 'Compile a circuit design JSON (schema proteus811.design.v1) into a real Proteus .pdsprj offline: auto-placement from real symbol outlines + A* routing (wire/trunk/label), byte-level project write. Does not launch Proteus or change the installation; returns counts and a per-net routing report (style/length/bends). Requires user approval because it writes a project file.',
+      parameters: {
+        type: 'object',
+        properties: {
+          design: { type: 'string', description: 'Path to the design JSON (schema proteus811.design.v1).' },
+          out: { type: 'string', description: 'Output .pdsprj path (default: same name as the design with .pdsprj).' },
+          template: { type: 'string', description: 'Optional blank .pdsprj template (default: a sample shipped with local Proteus).' },
+          title: { type: 'string', description: 'Optional project title (default: design title).' },
+          labelFallback: { type: 'boolean', default: true, description: 'Allow falling back to net labels when routing fails (default true); false = fail strictly.' },
+          exe: { type: 'string', description: 'Optional explicit PDS.EXE path (used to locate DATA/LIBRARY and sample template).' },
+        },
+        required: ['design'],
+        additionalProperties: false,
+      },
+      execute: guard('build'),
+    })
+
+    ctx.tools.register({
+      name: 'keil_proteus_verify',
+      description: 'Verify a built .pdsprj with the real Proteus engine on an isolated hidden instance (project copy; never touches the user desktop or original project): export native SDF netlist and compare connectivity against the design JSON (parts, per-net pin closure, short/open). Returns ok + comparison summary/failures. Requires user approval because it launches Proteus.',
+      parameters: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Path to the .pdsprj to verify.' },
+          design: { type: 'string', description: 'Path to the design JSON that produced it.' },
+          template: { type: 'string', description: 'Optional design template (must match the one used at build time).' },
+          workdir: { type: 'string', description: 'Optional private working directory for the project copy.' },
+          exe: { type: 'string', description: 'Optional explicit PDS.EXE path.' },
+        },
+        required: ['project', 'design'],
+        additionalProperties: false,
+      },
+      execute: guard('verify'),
     })
   },
 }

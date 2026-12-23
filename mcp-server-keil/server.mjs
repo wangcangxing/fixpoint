@@ -31,14 +31,18 @@ import {
 } from '../keil-core.mjs'
 import { runBuildFlashPipeline } from '../keil-pipeline.mjs'
 import {
+  buildProteusSchematicViaBridge,
   discoverProteusBridge,
   inspectProteusViaBridge,
+  libraryProteusViaBridge,
   startProteusAuto,
+  validateProteusDesignViaBridge,
+  verifyProteusSchematicViaBridge,
 } from '../keil-proteus-bridge.mjs'
 import { createSerialMonitor, getSerialStatus } from '../keil-serial-monitor.mjs'
 
 const SERVER_NAME = 'keil-c51'
-const SERVER_VERSION = '0.2.0'
+const SERVER_VERSION = '0.3.0'
 
 /** Core `run` contract implemented over node:child_process (non-blocking). */
 function run(argv, opts = {}) {
@@ -226,7 +230,7 @@ server.registerTool(
     title: 'Check Proteus bridge availability',
     description:
       'Check whether the proteus-bridge repo is linked and report PDS.EXE / Python availability. ' +
-      'Read-only: does not launch Proteus or modify any files. Call it before keil_proteus_inspect or keil_proteus_run.',
+      'Read-only: does not launch Proteus or modify any files. Call it before keil_proteus_inspect, keil_proteus_run, keil_proteus_build or keil_proteus_verify.',
     inputSchema: {},
   },
   async () => {
@@ -260,6 +264,132 @@ server.registerTool(
       return jsonResult(value)
     } catch (error) {
       return errorResult('keil_proteus_inspect', error)
+    }
+  },
+)
+
+server.registerTool(
+  'keil_proteus_build',
+  {
+    title: 'Compile a circuit design JSON into a Proteus project',
+    description:
+      'Compile a circuit design JSON (schema proteus811.design.v1: parts / nets / terminals) into a real .pdsprj offline: ' +
+      'auto-placement from real symbol outlines + A* routing (wire/trunk/label), byte-level project write. ' +
+      'Does not launch Proteus. Side effect: writes the output .pdsprj. Returns counts and a per-net routing report.',
+    inputSchema: {
+      design: z.string().describe('Path to the design JSON (schema proteus811.design.v1).'),
+      out: z.string().optional().describe('Output .pdsprj path (default: same name as the design with .pdsprj).'),
+      template: z.string().optional().describe('Optional blank .pdsprj template.'),
+      title: z.string().optional().describe('Optional project title.'),
+      labelFallback: z.boolean().optional().describe('Allow net-label fallback when routing fails (default true).'),
+      exe: z.string().optional().describe('Optional explicit PDS.EXE path.'),
+    },
+  },
+  async ({ design, out, template, title, labelFallback, exe } = {}) => {
+    try {
+      const value = await buildProteusSchematicViaBridge({
+        design,
+        out,
+        template,
+        title,
+        labelFallback,
+        exe,
+        run,
+      })
+      if (value?.ok === false) return failedResult(JSON.stringify(value, null, 2))
+      return jsonResult(value)
+    } catch (error) {
+      return errorResult('keil_proteus_build', error)
+    }
+  },
+)
+
+server.registerTool(
+  'keil_proteus_verify',
+  {
+    title: 'Verify a Proteus project against its design netlist',
+    description:
+      'Open a project copy in an isolated hidden Proteus instance, export the native SDF netlist and compare connectivity ' +
+      'with the design JSON (parts, per-net pin closure, short/open). Never touches the user desktop or original project. ' +
+      'Side effects: launches a real hidden Proteus process. A connectivity mismatch returns isError with the full comparison JSON.',
+    inputSchema: {
+      project: z.string().describe('Path to the .pdsprj to verify.'),
+      design: z.string().describe('Path to the design JSON that produced it.'),
+      template: z.string().optional().describe('Optional design template (must match the one used at build time).'),
+      workdir: z.string().optional().describe('Optional private working directory for the project copy.'),
+      exe: z.string().optional().describe('Optional explicit PDS.EXE path.'),
+    },
+  },
+  async ({ project, design, template, workdir, exe } = {}) => {
+    try {
+      const value = await verifyProteusSchematicViaBridge({
+        project,
+        design,
+        template,
+        workdir,
+        exe,
+        run,
+      })
+      if (value?.ok === false && value.comparison) {
+        return failedResult(JSON.stringify(value, null, 2))
+      }
+      if (value?.ok === false) {
+        const failed = value.error ? value : { ...value, error: 'Proteus verify failed' }
+        return failedResult(JSON.stringify(failed, null, 2))
+      }
+      return jsonResult(value)
+    } catch (error) {
+      return errorResult('keil_proteus_verify', error)
+    }
+  },
+)
+
+server.registerTool(
+  'keil_proteus_design_validate',
+  {
+    title: 'Validate a circuit design JSON offline',
+    description:
+      'Validate a design JSON (schema proteus811.design.v1): unknown refs, isolated pins, one pin on multiple nets, duplicate net names. ' +
+      'Read-only: does not launch Proteus or write files.',
+    inputSchema: {
+      design: z.string().describe('Path to the design JSON.'),
+      exe: z.string().optional().describe('Optional explicit PDS.EXE path (only to locate the device library).'),
+    },
+  },
+  async ({ design, exe } = {}) => {
+    try {
+      const value = await validateProteusDesignViaBridge({ design, exe, run })
+      if (value?.ok === false) return failedResult(JSON.stringify(value, null, 2))
+      return jsonResult(value)
+    } catch (error) {
+      return errorResult('keil_proteus_design_validate', error)
+    }
+  },
+)
+
+server.registerTool(
+  'keil_proteus_library',
+  {
+    title: 'Query the local Proteus device catalogue',
+    description:
+      'Read the installed Proteus device catalogue offline (read-only): action=search finds devices by keyword; ' +
+      'action=pins reads the real pin names of a device. Use it before writing a design JSON so pins are not guessed.',
+    inputSchema: {
+      action: z.enum(['search', 'pins']).describe('search = find devices by keyword; pins = read real pin names of one device.'),
+      query: z.string().optional().describe('action=search: keyword to search for.'),
+      device: z.string().optional().describe('action=pins: device name.'),
+      library: z.string().optional().describe('Optional library name when a device exists in several libraries.'),
+      limit: z.number().min(1).max(200).optional().describe('action=search: maximum results (default 40).'),
+      exe: z.string().optional().describe('Optional explicit PDS.EXE path.'),
+    },
+  },
+  async ({ action, query, device, library, limit, exe } = {}) => {
+    try {
+      const value = await libraryProteusViaBridge({ action, query, device, library, limit, exe, run })
+      if (value?.ok === false) return failedResult(JSON.stringify(value, null, 2))
+      return jsonResult(value)
+    } catch (error) {
+      return errorResult('keil_proteus_library', error)
     }
   },
 )

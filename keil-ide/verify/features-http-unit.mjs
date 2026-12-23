@@ -309,11 +309,11 @@ test('R2: /api/search, /api/search/replace, 405/403 guards, /api/plugins & keil_
     assert.equal(oobRes.status, 403)
     assert.equal(await readFile(join(outsideDir, 'secret.c'), 'utf8'), 'LED_ON();\n')
 
-    // 6) GET /api/plugins lists keil_grep (27 tools total) and POST /api/tools/call works
+    // 6) GET /api/plugins lists keil_grep (31 tools total) and POST /api/tools/call works
     const pluginsRes = await fetch(`${host.base}/api/plugins`)
     assert.equal(pluginsRes.status, 200)
     const pluginsBody = await pluginsRes.json()
-    assert.equal(pluginsBody.counts.tools, 27)
+    assert.equal(pluginsBody.counts.tools, 31)
     assert.ok(pluginsBody.tools.some((t) => t.name === 'keil_grep'))
 
     const callRes = await fetch(`${host.base}/api/tools/call`, {
