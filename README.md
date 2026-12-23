@@ -10,7 +10,7 @@
 到 [Releases](https://github.com/wangcangxing/fixpoint/releases) 下载 `Fixpoint-Setup-<版本>.exe`（NSIS 安装包，带开始菜单项与卸载程序）。
 **未做代码签名** → 首次运行可能被 SmartScreen 拦一下（"更多信息 → 仍要运行"）。
 
-> ⚠️ 当前 `build/installer/` 里的安装包是**旧产物，未随本轮能力接入重建**（例如 `Fixpoint-Setup-0.1.0.exe`）。`build/app` 暂存目录已刷新；要用到串口/Proteus/七阶段流水线等新能力，请按下方「从源码运行」或「打包与安装包」重新打包。
+> 最新正式安装包为 [Fixpoint v0.3.0](https://github.com/wangcangxing/fixpoint/releases/tag/v0.3.0)（`Fixpoint-Setup-0.3.0.exe`），已包含串口监视、Proteus 仿真、七阶段流水线、UVSOCK 调试与 SDCC 适配等能力。
 
 ## 配套工具链
 
@@ -164,7 +164,7 @@ node tools/run-checks.mjs                  # 完整检查
 node tools/package.mjs                     # 暂存出自包含副本 → build/app
 # 1) 正规打包（带图标与 exe 元数据）
 npx @electron/packager@18 build/app Fixpoint --platform=win32 --arch=x64 `
-  --out=build/dist-packager --overwrite --asar --prune --app-version=0.1.0 `
+  --out=build/dist-packager --overwrite --asar --prune --app-version=0.3.0 `
   --electron-version=<你的 electron 版本> --icon=assets/fixpoint.ico
 # 2) 安装包（NSIS）
 npx electron-builder@25 --prepackaged build/dist-packager/Fixpoint-win32-x64 `
@@ -172,7 +172,7 @@ npx electron-builder@25 --prepackaged build/dist-packager/Fixpoint-win32-x64 `
 ```
 
 - `tools/package.mjs` 的 `ENGINES` 已加入本轮新引擎（`keil-symbol-locate.mjs`、`keil-serial-capture.mjs`、`keil-netlist-analyze.mjs`、`keil-pipeline-history.mjs`、`keil-pipeline-loop.mjs`），当前 stage 输出 `engines=43`，重跑正常；`build/app` 已刷新暂存。
-- **安装包未随本轮重新打包**：`build/installer/Fixpoint-Setup-0.1.0.exe` 等仍是旧产物，需按上面两步重建（依赖 electron-builder / electron-packager）。
+- 当前最新安装包为 `Fixpoint-Setup-0.3.0.exe`（已发布至 [GitHub Releases](https://github.com/wangcangxing/fixpoint/releases/tag/v0.3.0)，附 `.blockmap` 与 `latest.yml`）；本地如需重建，按上方两步执行即可。
 
 ## 已知边界
 
@@ -181,7 +181,6 @@ npx electron-builder@25 --prepackaged build/dist-packager/Fixpoint-win32-x64 `
 - 烧录：本机 stcgal 的 **STC 8051 串口 ISP** 弹层保留；同时通过 `universal-flasher` 支持 `c51 / stm32-swd / stm32-isp / esp / wch / avr` 6 种模式（其中 `stm32-swd / stm32-isp / esp / avr` 支持回读）。**真实烧录、真实芯片回读与真实串口（真 COM 口）尚未做真机验证**（用户已明确暂缓真机验证）；现有验证基于假烧录器 / 假串口 / 真实 UV4 / 真实隔离 Proteus 虚拟仿真
 - **只实测了部分样例**：集成与真实仿真验证覆盖 `LCD1602.pdsprj + demo/Objects/led.hex` 等样例，未覆盖所有工程
 - **SDF 网表分析的边界**：无法判断「器件引脚全集 / 多驱动 / 引脚冲突」，只报数据能支撑的问题（单节点网络、重复节点、未接入器件、MCU 引脚）
-- 安装包尚未随本轮重建（见「打包与安装包」），`build/installer/` 里的旧产物不代表当前源码能力
 - 器件库读自你本机 Keil（本机为 2017 年版），**不含 STC / STC15 / N76E003**；这类芯片请选兼容的 `AT89C52`
 
 ## 许可证与软件著作权
