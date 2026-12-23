@@ -11,7 +11,6 @@ keil-ide/verify/*.png
 
 # DSH 侧插件与第三方快照（本次不发布）
 vendor/
-mcp-server-keil/
 dsh-plugin-keil/
 keil-build.ps1
 

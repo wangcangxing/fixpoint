@@ -1,0 +1,30 @@
+{
+  "name": "keil-c51-mcp-server",
+  "version": "0.2.0",
+  "private": true,
+  "description": "MCP server (stdio) exposing Keil C51 / uVision command-line build tools for 8051 projects.",
+  "type": "module",
+  "main": "server.mjs",
+  "bin": {
+    "keil-c51-mcp-server": "server.mjs"
+  },
+  "files": [
+    "server.mjs",
+    "README.md"
+  ],
+  "license": "SEE LICENSE IN ../LICENSE",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "keil",
+    "c51",
+    "8051"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.0.0"
+  }
+}
