@@ -85,6 +85,7 @@ import { discoverProteus } from '../keil-proteus.mjs'
 import {
   buildProteusSchematicViaBridge,
   discoverProteusBridge,
+  exportProteusDesignViaBridge,
   inspectProteusViaBridge,
   libraryProteusViaBridge,
   startProteusAuto,
@@ -885,6 +886,16 @@ async function getPluginHost(settings) {
             exe: exe ? String(exe).trim() : undefined,
           })
         },
+        readSchematic: async ({ project, out } = {}) => {
+          const cfg = latestSettings?.proteus ?? {}
+          const clean = String(project ?? '').trim()
+          if (!clean) return { ok: false, code: 'INVALID_INPUT', error: '需要提供 project（.pdsprj 路径）' }
+          return exportProteusDesignViaBridge({
+            overrideDir: cfg.bridgeDir ?? '',
+            project: clean,
+            out: out ? String(out).trim() : undefined,
+          })
+        },
         run: async ({ project, firmware, mcu, seconds, log, netlist, screenshot, workdir, exe } = {}) => {
           const cfg = latestSettings?.proteus ?? {}
           const clean = String(project ?? '').trim()
@@ -1026,6 +1037,7 @@ const C51_SYSTEM_PROMPT = [
   '- 8051 地址空间编码为 0xSSSS_AAAA：CODE=0xFF00、XDATA=0x0100。',
   '- 常用 SFR 由 <reg51.h> 提供（P0~P3、TMOD、TH0/TL0、SCON、IE、IP…）；sbit 只能定义在 SFR 的位上。',
   '- 带 [当前器件] / [器件库] 标签的 ROM/RAM/头文件/SFR 来自本机 Keil 器件库，以此为准；库里没有的型号（如 STC 系列）不要编造参数，说明不确定并建议兼容型号（如 AT89C52）。',
+  '原理图读取：已有 .pdsprj 优先调用 keil_proteus_read_schematic 直接离线读取结构（parts/nets/terminals）；若结果 fallback="image"（或 code="PROJECT_UNREADABLE"），必须明确告诉用户「工程无法离线读取，已转向图片理解」，并请用户把 Proteus 原理图截图粘贴/拖入聊天，或直接分析消息中已附的原理图图片；不要猜测被遮挡/缺失的连接。',
   '回答要求：简洁、可执行；给出代码修改时用一个 ```c 代码块输出**完整文件内容**，并在代码块**外面**、紧挨代码块上一行写 `FILE: <绝对路径>`——**绝对不要把 `FILE:` 写进代码块里面**（它会被当成代码写进文件）。',
 ].join('\n')
 
@@ -1552,6 +1564,7 @@ const AUTO_APPROVE_TOOLS = new Set([
   'keil_proteus_inspect',
   'keil_proteus_design_validate',
   'keil_proteus_library',
+  'keil_proteus_read_schematic',
 ])
 const pendingToolApprovals = new Map()
 const MAX_TOOL_TURNS = 6

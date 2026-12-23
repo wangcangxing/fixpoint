@@ -171,7 +171,7 @@ test('plugin lifecycle: config, inject, disable, duplicate rollback and disposal
   await assert.rejects(() => host.callTool('test_echo', { value: 'hi' }), (error) => error.code === 'HOST_DISPOSED')
 })
 
-test('built-in plugins register 31 tools across 10 plugins and honour config overrides', async () => {
+test('built-in plugins register 32 tools across 10 plugins and honour config overrides', async () => {
   const host = createPluginHost({
     plugins: BUILTIN_PLUGINS,
     config: {
@@ -215,6 +215,7 @@ test('built-in plugins register 31 tools across 10 plugins and honour config ove
     'keil_proteus_library',
     'keil_proteus_build',
     'keil_proteus_verify',
+    'keil_proteus_read_schematic',
   ])
   for (const tool of host.listTools()) {
     for (const [propName, propSchema] of Object.entries(tool.parameters?.properties ?? {})) {
@@ -520,7 +521,7 @@ test('HTTP: /api/plugins, /api/tools and /api/tools/call use the built-in host',
     assert.equal(list.apiVersion, 1)
     assert.equal(list.counts.plugins, 10)
     assert.equal(list.counts.active, 10)
-    assert.equal(list.counts.tools, 31)
+    assert.equal(list.counts.tools, 32)
     assert.equal(list.plugins.find((plugin) => plugin.name === 'keil-c51-lint').config.maxDiagnostics, 1)
     const buildTool = list.tools.find((tool) => tool.name === 'keil_build')
     assert.equal(buildTool.parameters.properties.project.type, 'string')
@@ -634,7 +635,7 @@ test('packaging engine list includes the new plugin host modules', async () => {
   assert.match(pkg, /'keil-proteus-bridge\.mjs'/)
 })
 
-test('keil-proteus plugin exposes 7 tools backed by injected proteus service and degrades cleanly', async () => {
+test('keil-proteus plugin exposes 8 tools backed by injected proteus service and degrades cleanly', async () => {
   const calls = []
   const fakeProteus = {
     status: async () => {
@@ -671,6 +672,25 @@ test('keil-proteus plugin exposes 7 tools backed by injected proteus service and
       calls.push(['verify', args.project, args.design])
       return { ok: true, comparison: { summary: { partsExpected: 2, partsFound: 2, netsMatched: 2 } } }
     },
+    readSchematic: async (args) => {
+      calls.push(['readSchematic', args.project])
+      if (args.project === 'opaque.pdsprj') {
+        return {
+          ok: false,
+          code: 'PROJECT_UNREADABLE',
+          fallback: 'image',
+          fallbackHint: '请截图',
+          nextStep: 'image-understanding',
+          instruction: '已转向图片理解',
+        }
+      }
+      return {
+        ok: true,
+        design: { schema: 'proteus811.design.v1', parts: [{ ref: 'R1', device: 'RES' }], nets: [] },
+        stats: { parts: 1, nets: 0, terminals: 0 },
+        layout: { units: 'native', parts: [] },
+      }
+    },
   }
   const host = createPluginHost({ plugins: BUILTIN_PLUGINS, services: { proteus: fakeProteus } })
   try {
@@ -702,6 +722,15 @@ test('keil-proteus plugin exposes 7 tools backed by injected proteus service and
     assert.equal(built.counts.parts, 2)
     const verified = await host.callTool('keil_proteus_verify', { project: 'rc.pdsprj', design: 'rc.json' })
     assert.equal(verified.comparison.summary.netsMatched, 2)
+    const read = await host.callTool('keil_proteus_read_schematic', { project: 'rc.pdsprj' })
+    assert.equal(read.ok, true)
+    assert.equal(read.stats.parts, 1)
+    const unreadable = await host.callTool('keil_proteus_read_schematic', { project: 'opaque.pdsprj' })
+    assert.equal(unreadable.ok, false)
+    assert.equal(unreadable.code, 'PROJECT_UNREADABLE')
+    assert.equal(unreadable.fallback, 'image')
+    assert.equal(unreadable.nextStep, 'image-understanding')
+    assert.match(unreadable.instruction, /图片理解/)
     assert.deepEqual(calls, [
       'status',
       ['inspect', 'board.pdsprj'],
@@ -710,10 +739,13 @@ test('keil-proteus plugin exposes 7 tools backed by injected proteus service and
       ['library', 'search', '80C51', undefined],
       ['build', 'rc.json', 'rc.pdsprj', false, 'RC'],
       ['verify', 'rc.pdsprj', 'rc.json'],
+      ['readSchematic', 'rc.pdsprj'],
+      ['readSchematic', 'opaque.pdsprj'],
     ])
     // New tools must declare required fields so a missing argument fails at schema validation.
     await assert.rejects(() => host.callTool('keil_proteus_build', {}), (error) => error.code === 'TOOL_ARGS')
     await assert.rejects(() => host.callTool('keil_proteus_verify', { project: 'rc.pdsprj' }), (error) => error.code === 'TOOL_ARGS')
+    await assert.rejects(() => host.callTool('keil_proteus_read_schematic', {}), (error) => error.code === 'TOOL_ARGS')
   } finally {
     host.dispose()
   }

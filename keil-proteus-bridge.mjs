@@ -115,6 +115,14 @@ export function buildProteusVerifyArgs({
   return args;
 }
 
+/** Build argv for `proteus-bridge export-design` (reverse-convert .pdsprj; pure function). */
+export function buildProteusExportDesignArgs({ cliPath, project, out }) {
+  const args = [cliPath, 'export-design', String(project ?? '')];
+  if (out) args.push('-o', String(out));
+  args.push('--json');
+  return args;
+}
+
 /** Build argv for `proteus-bridge design validate` (offline; pure function). */
 export function buildProteusDesignValidateArgs({ cliPath, design, exe }) {
   const args = [cliPath, 'design', 'validate', String(design ?? '')];
@@ -221,7 +229,14 @@ async function callSchematicCli({
       return { ...parsed, ok: false, linked: true, root: resolved.root };
     }
     if (parsed.error) {
-      return { ok: false, code: failureCode, error: String(parsed.error), linked: true, root: resolved.root };
+      return {
+        ok: false,
+        code: parsed.code ? String(parsed.code) : failureCode,
+        error: String(parsed.error),
+        ...(parsed.fallback ? { fallback: String(parsed.fallback), fallbackHint: String(parsed.fallbackHint || '') } : {}),
+        linked: true,
+        root: resolved.root,
+      };
     }
     if (exitCode === 0) {
       return { ...parsed, ok: parsed.ok !== false, linked: true, root: resolved.root };
@@ -234,10 +249,12 @@ async function callSchematicCli({
       error: `proteus-bridge ${cliArgs[1] || 'CLI'} 输出不是合法 JSON`,
     };
   }
+  const failure = parseBridgeFailure(res?.stdout ?? '', res?.stderr ?? '', exitCode);
   return {
     ok: false,
-    code: failureCode,
-    error: parseBridgeError(res?.stdout ?? '', res?.stderr ?? '', exitCode),
+    code: failure.code || failureCode,
+    error: failure.error,
+    ...(failure.fallback ? { fallback: failure.fallback, fallbackHint: failure.fallbackHint } : {}),
   };
 }
 
@@ -317,6 +334,44 @@ export async function verifyProteusSchematicViaBridge({
       exe: exe ? String(exe).trim() : undefined,
     }),
   });
+}
+
+/**
+ * Reverse-convert an existing .pdsprj into a buildable design JSON online-free.
+ * When the sheet cannot be decoded, the bridge surfaces the explicit
+ * `fallback: "image"` contract and an instruction to switch to image reading.
+ */
+export async function exportProteusDesignViaBridge({
+  overrideDir = '',
+  project,
+  out,
+  run,
+  signal,
+} = {}) {
+  const cleanProject = String(project ?? '').trim();
+  if (!cleanProject) {
+    return { ok: false, code: 'INVALID_INPUT', error: '需要提供 project（.pdsprj 路径）' };
+  }
+  const result = await callSchematicCli({
+    overrideDir,
+    run,
+    signal,
+    timeoutMs: 120000,
+    failureCode: 'READ_FAILED',
+    buildArgs: (cliPath) => buildProteusExportDesignArgs({
+      cliPath,
+      project: cleanProject,
+      out: out ? String(out).trim() : undefined,
+    }),
+  });
+  if (!result.ok && result.fallback === 'image') {
+    return {
+      ...result,
+      nextStep: 'image-understanding',
+      instruction: '离线读取工程失败：无法把该 .pdsprj 解码成原理图结构。已转向图片理解——请明确告知用户，并请其在 Proteus 中打开原理图后截图（粘贴或拖入聊天）；如果用户已经随消息附上原理图图片，直接基于图片分析，不要猜测连接关系。',
+    };
+  }
+  return result;
 }
 
 /** Offline validation of a design JSON against installed symbol pins. */
@@ -449,7 +504,7 @@ export async function discoverProteusBridge({ overrideDir = '', run, explicitPds
   };
 }
 
-function parseBridgeError(stdoutBuf, stderrBuf, exitCode) {
+function parseBridgeFailure(stdoutBuf, stderrBuf, exitCode) {
   const lines = `${stderrBuf}\n${stdoutBuf}`
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -458,12 +513,28 @@ function parseBridgeError(stdoutBuf, stderrBuf, exitCode) {
     if (!lines[i].startsWith('{')) continue;
     try {
       const parsed = JSON.parse(lines[i]);
-      if (parsed && typeof parsed === 'object' && parsed.error) return String(parsed.error);
+      if (parsed && typeof parsed === 'object' && parsed.error) {
+        return {
+          error: String(parsed.error),
+          code: parsed.code ? String(parsed.code) : '',
+          fallback: parsed.fallback ? String(parsed.fallback) : '',
+          fallbackHint: parsed.fallbackHint ? String(parsed.fallbackHint) : '',
+        };
+      }
     } catch {
       // keep looking upwards
     }
   }
-  return stderrBuf.trim() || `proteus-bridge CLI exited with code ${exitCode}`;
+  return {
+    error: stderrBuf.trim() || `proteus-bridge CLI exited with code ${exitCode}`,
+    code: '',
+    fallback: '',
+    fallbackHint: '',
+  };
+}
+
+function parseBridgeError(stdoutBuf, stderrBuf, exitCode) {
+  return parseBridgeFailure(stdoutBuf, stderrBuf, exitCode).error;
 }
 
 /**

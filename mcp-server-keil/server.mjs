@@ -33,6 +33,7 @@ import { runBuildFlashPipeline } from '../keil-pipeline.mjs'
 import {
   buildProteusSchematicViaBridge,
   discoverProteusBridge,
+  exportProteusDesignViaBridge,
   inspectProteusViaBridge,
   libraryProteusViaBridge,
   startProteusAuto,
@@ -42,7 +43,7 @@ import {
 import { createSerialMonitor, getSerialStatus } from '../keil-serial-monitor.mjs'
 
 const SERVER_NAME = 'keil-c51'
-const SERVER_VERSION = '0.3.0'
+const SERVER_VERSION = '0.4.0'
 
 /** Core `run` contract implemented over node:child_process (non-blocking). */
 function run(argv, opts = {}) {
@@ -340,6 +341,30 @@ server.registerTool(
       return jsonResult(value)
     } catch (error) {
       return errorResult('keil_proteus_verify', error)
+    }
+  },
+)
+
+server.registerTool(
+  'keil_proteus_read_schematic',
+  {
+    title: 'Read an existing Proteus schematic directly (reverse conversion)',
+    description:
+      'Read an existing .pdsprj directly offline: reverse-convert it into a buildable design JSON (schema proteus811.design.v1: ' +
+      'parts / nets / terminals) plus layout reference. Read-only: does not launch Proteus or modify the project. ' +
+      'If the sheet cannot be decoded offline, the result is isError with code=PROJECT_UNREADABLE, fallback="image" and an ' +
+      'instruction to switch to image understanding (ask the user for a Proteus schematic screenshot or analyze an attached image).',
+    inputSchema: {
+      project: z.string().describe('Path to the existing .pdsprj project to read.'),
+    },
+  },
+  async ({ project } = {}) => {
+    try {
+      const value = await exportProteusDesignViaBridge({ project, run })
+      if (value?.ok === false) return failedResult(JSON.stringify(value, null, 2))
+      return jsonResult(value)
+    } catch (error) {
+      return errorResult('keil_proteus_read_schematic', error)
     }
   },
 )

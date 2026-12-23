@@ -17,11 +17,13 @@ import {
   buildProteusAutoArgs,
   buildProteusBuildArgs,
   buildProteusDesignValidateArgs,
+  buildProteusExportDesignArgs,
   buildProteusInspectArgs,
   buildProteusLibraryArgs,
   buildProteusSchematicViaBridge,
   buildProteusVerifyArgs,
   discoverProteusBridge,
+  exportProteusDesignViaBridge,
   inspectProteusViaBridge,
   libraryProteusViaBridge,
   resolveProteusBridgeRoot,
@@ -141,6 +143,12 @@ test('resolveProteusBridgeRoot + argv builders are pure and reject missing roots
     assert.deepEqual(buildProteusDesignValidateArgs({ cliPath: 'cli.mjs', design: 'rc.json' }), [
       'cli.mjs', 'design', 'validate', 'rc.json', '--json',
     ])
+    assert.deepEqual(buildProteusExportDesignArgs({ cliPath: 'cli.mjs', project: 'rc.pdsprj' }), [
+      'cli.mjs', 'export-design', 'rc.pdsprj', '--json',
+    ])
+    assert.deepEqual(buildProteusExportDesignArgs({ cliPath: 'cli.mjs', project: 'rc.pdsprj', out: 'rc.json' }), [
+      'cli.mjs', 'export-design', 'rc.pdsprj', '-o', 'rc.json', '--json',
+    ])
     assert.deepEqual(
       buildProteusLibraryArgs({ cliPath: 'cli.mjs', action: 'search', query: '80C51', limit: 5 }),
       ['cli.mjs', 'library', 'search', '80C51', '--limit', '5', '--json'],
@@ -243,6 +251,54 @@ test('schematic bridge commands parse JSON, keep verify mismatch reports, and va
     })
     assert.equal(pins.pins.length, 2)
 
+    const exported = await exportProteusDesignViaBridge({
+      overrideDir: fake.root,
+      project: 'rc.pdsprj',
+      run: runner({
+        ok: true,
+        project: 'D:/tmp/rc.pdsprj',
+        design: { schema: 'proteus811.design.v1', parts: [{ ref: 'R1', device: 'RES' }], nets: [], terminals: [] },
+        stats: { parts: 1, nets: 0, terminals: 0 },
+        layout: { units: 'native', parts: [] },
+        warnings: [],
+      }),
+    })
+    assert.equal(exported.ok, true)
+    assert.equal(exported.stats.parts, 1)
+    assert.equal(exported.design.schema, 'proteus811.design.v1')
+    assert.deepEqual(calls.at(-1).slice(2), ['export-design', 'rc.pdsprj', '--json'])
+
+    // A sheet that cannot be decoded must say so and point at image understanding.
+    const unreadable = await exportProteusDesignViaBridge({
+      overrideDir: fake.root,
+      project: 'board.pdsprj',
+      run: runner('', 1, JSON.stringify({
+        ok: false,
+        error: '无法离线读取原理图: Overlapping recognized object records',
+        code: 'PROJECT_UNREADABLE',
+        fallback: 'image',
+        fallbackHint: '请转向图片理解：截图后粘贴到聊天。',
+      })),
+    })
+    assert.equal(unreadable.ok, false)
+    assert.equal(unreadable.code, 'PROJECT_UNREADABLE')
+    assert.equal(unreadable.fallback, 'image')
+    assert.equal(unreadable.fallbackHint, '请转向图片理解：截图后粘贴到聊天。')
+    assert.equal(unreadable.nextStep, 'image-understanding')
+    assert.match(unreadable.instruction, /图片理解/)
+    assert.deepEqual(calls.at(-1).slice(2), ['export-design', 'board.pdsprj', '--json'])
+
+    // A missing project is not an image-fallback case.
+    const missingProject = await exportProteusDesignViaBridge({
+      overrideDir: fake.root,
+      project: 'missing.pdsprj',
+      run: runner('', 1, JSON.stringify({ ok: false, error: '工程文件不存在: missing.pdsprj', code: 'PROJECT_NOT_FOUND' })),
+    })
+    assert.equal(missingProject.ok, false)
+    assert.equal(missingProject.code, 'PROJECT_NOT_FOUND')
+    assert.equal(missingProject.fallback, undefined)
+    assert.equal(missingProject.instruction, undefined)
+
     // Input guards never call the CLI.
     const before = calls.length
     assert.equal((await buildProteusSchematicViaBridge({ overrideDir: fake.root, design: '  ', run: runner({}) })).code, 'INVALID_INPUT')
@@ -251,6 +307,7 @@ test('schematic bridge commands parse JSON, keep verify mismatch reports, and va
     assert.equal((await libraryProteusViaBridge({ overrideDir: fake.root, action: 'nope', run: runner({}) })).code, 'INVALID_INPUT')
     assert.equal((await libraryProteusViaBridge({ overrideDir: fake.root, action: 'search', run: runner({}) })).code, 'INVALID_INPUT')
     assert.equal((await libraryProteusViaBridge({ overrideDir: fake.root, action: 'pins', run: runner({}) })).code, 'INVALID_INPUT')
+    assert.equal((await exportProteusDesignViaBridge({ overrideDir: fake.root, project: ' ', run: runner({}) })).code, 'INVALID_INPUT')
     assert.equal(calls.length, before)
 
     const missing = await buildProteusSchematicViaBridge({
@@ -472,6 +529,31 @@ test('real proteus-bridge sibling link: offline design validate + build produce 
     assert.equal(bytes.subarray(0, 4).toString('binary'), 'PK\x03\x04')
     // Reserved power names are surfaced as warnings (here there are none).
     assert.deepEqual(built.warnings, [])
+
+    // Reverse conversion: the built project reads back into a buildable design.
+    const designOut = join(dir, 'rc-export.json')
+    const exported = await exportProteusDesignViaBridge({ project: out, out: designOut })
+    assert.equal(exported.ok, true, exported.error)
+    assert.equal(exported.stats.parts, 2)
+    assert.equal(exported.stats.nets, 2)
+    assert.equal(exported.stats.terminals, 0)
+    const roundtrip = JSON.parse(await readFile(designOut, 'utf8'))
+    assert.equal(roundtrip.schema, 'proteus811.design.v1')
+    assert.equal(roundtrip.parts.length, 2)
+    assert.equal(roundtrip.nets.length, 2)
+    const ret = roundtrip.nets.find((n) => n.name === 'RET')
+    assert.equal(ret.style, 'label')
+    assert.deepEqual(ret.pins.slice().sort(), ['C1.2', 'R1.1'])
+
+    // An undecodable file must report fallback=image + switch instruction.
+    const bad = join(dir, 'undecodable.pdsprj')
+    await writeFile(bad, 'not a real proteus project', 'utf8')
+    const fallback = await exportProteusDesignViaBridge({ project: bad })
+    assert.equal(fallback.ok, false)
+    assert.equal(fallback.code, 'PROJECT_UNREADABLE')
+    assert.equal(fallback.fallback, 'image')
+    assert.equal(fallback.nextStep, 'image-understanding')
+    assert.match(fallback.instruction, /图片理解/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

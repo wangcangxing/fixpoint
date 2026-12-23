@@ -1007,7 +1007,7 @@ const serialPlugin = {
 
 const proteusPlugin = {
   name: 'keil-proteus',
-  description: 'Proteus virtual simulation and schematic compiler (proteus-bridge): offline .pdsprj inspection, isolated-instance simulation with firmware binding and SDF netlist feedback, plus design JSON -> auto-placed/A*-routed .pdsprj build and SDF connectivity verify.',
+  description: 'Proteus virtual simulation and schematic compiler (proteus-bridge): offline .pdsprj inspection, isolated-instance simulation with firmware binding and SDF netlist feedback, design JSON -> auto-placed/A*-routed .pdsprj build and SDF connectivity verify, plus direct offline schematic reading with explicit image-understanding fallback.',
   inject: ['tools'],
   Config: {},
   apply(ctx) {
@@ -1134,6 +1134,20 @@ const proteusPlugin = {
         additionalProperties: false,
       },
       execute: guard('verify'),
+    })
+
+    ctx.tools.register({
+      name: 'keil_proteus_read_schematic',
+      description: 'Read an existing .pdsprj schematic directly (offline reverse conversion to buildable design JSON: parts / nets / terminals, plus layout positions). Read-only: does not launch Proteus or modify the project. If the sheet cannot be decoded offline, the result explicitly carries fallback:"image" + an instruction to switch to image understanding (ask the user for a Proteus schematic screenshot pasted into chat, or analyze an attached schematic image) — never guess connections.',
+      parameters: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Path to the existing .pdsprj project to read.' },
+        },
+        required: ['project'],
+        additionalProperties: false,
+      },
+      execute: guard('readSchematic'),
     })
   },
 }
