@@ -115,10 +115,15 @@ export function buildProteusVerifyArgs({
   return args;
 }
 
-/** Build argv for `proteus-bridge export-design` (reverse-convert .pdsprj; pure function). */
-export function buildProteusExportDesignArgs({ cliPath, project, out }) {
+/**
+ * Build argv for `proteus-bridge export-design` (reverse-convert .pdsprj; pure function).
+ * `viaProteus: true` appends `--via-proteus` (isolated hidden Proteus SDF netlist
+ * fallback); without it the argv is unchanged.
+ */
+export function buildProteusExportDesignArgs({ cliPath, project, out, viaProteus }) {
   const args = [cliPath, 'export-design', String(project ?? '')];
   if (out) args.push('-o', String(out));
+  if (viaProteus) args.push('--via-proteus');
   args.push('--json');
   return args;
 }
@@ -234,6 +239,7 @@ async function callSchematicCli({
         code: parsed.code ? String(parsed.code) : failureCode,
         error: String(parsed.error),
         ...(parsed.fallback ? { fallback: String(parsed.fallback), fallbackHint: String(parsed.fallbackHint || '') } : {}),
+        ...pickBridgeExtras(parsed),
         linked: true,
         root: resolved.root,
       };
@@ -255,6 +261,7 @@ async function callSchematicCli({
     code: failure.code || failureCode,
     error: failure.error,
     ...(failure.fallback ? { fallback: failure.fallback, fallbackHint: failure.fallbackHint } : {}),
+    ...(failure.extras || {}),
   };
 }
 
@@ -337,14 +344,19 @@ export async function verifyProteusSchematicViaBridge({
 }
 
 /**
- * Reverse-convert an existing .pdsprj into a buildable design JSON online-free.
+ * Reverse-convert an existing .pdsprj into a buildable design JSON offline.
  * When the sheet cannot be decoded, the bridge surfaces the explicit
  * `fallback: "image"` contract and an instruction to switch to image reading.
+ * With `viaProteus: true` the CLI may fall back to an isolated hidden Proteus
+ * SDF netlist export (`source: "sdf-netlist"`, connectivity-only design JSON,
+ * `layout: null`, possibly missing library/model info); any extra failure
+ * fields reported by the bridge (e.g. SDF stage details) are passed through.
  */
 export async function exportProteusDesignViaBridge({
   overrideDir = '',
   project,
   out,
+  viaProteus = false,
   run,
   signal,
 } = {}) {
@@ -352,16 +364,19 @@ export async function exportProteusDesignViaBridge({
   if (!cleanProject) {
     return { ok: false, code: 'INVALID_INPUT', error: '需要提供 project（.pdsprj 路径）' };
   }
+  const useViaProteus = Boolean(viaProteus);
   const result = await callSchematicCli({
     overrideDir,
     run,
     signal,
-    timeoutMs: 120000,
+    // The via-Proteus path launches a hidden Proteus instance, so allow more time.
+    timeoutMs: useViaProteus ? 300000 : 120000,
     failureCode: 'READ_FAILED',
     buildArgs: (cliPath) => buildProteusExportDesignArgs({
       cliPath,
       project: cleanProject,
       out: out ? String(out).trim() : undefined,
+      viaProteus: useViaProteus,
     }),
   });
   if (!result.ok && result.fallback === 'image') {
@@ -504,6 +519,17 @@ export async function discoverProteusBridge({ overrideDir = '', run, explicitPds
   };
 }
 
+/**
+ * Extra fields carried by a bridge error JSON (anything besides the known
+ * ok/error/code/fallback/fallbackHint keys), e.g. SDF stage details from
+ * `export-design --via-proteus`. Passed through untouched.
+ */
+function pickBridgeExtras(source) {
+  if (!source || typeof source !== 'object') return {};
+  const { ok, error, code, fallback, fallbackHint, ...extras } = source;
+  return extras;
+}
+
 function parseBridgeFailure(stdoutBuf, stderrBuf, exitCode) {
   const lines = `${stderrBuf}\n${stdoutBuf}`
     .split(/\r?\n/)
@@ -519,6 +545,7 @@ function parseBridgeFailure(stdoutBuf, stderrBuf, exitCode) {
           code: parsed.code ? String(parsed.code) : '',
           fallback: parsed.fallback ? String(parsed.fallback) : '',
           fallbackHint: parsed.fallbackHint ? String(parsed.fallbackHint) : '',
+          extras: pickBridgeExtras(parsed),
         };
       }
     } catch {
@@ -530,6 +557,7 @@ function parseBridgeFailure(stdoutBuf, stderrBuf, exitCode) {
     code: '',
     fallback: '',
     fallbackHint: '',
+    extras: {},
   };
 }
 

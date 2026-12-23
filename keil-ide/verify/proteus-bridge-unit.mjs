@@ -149,6 +149,18 @@ test('resolveProteusBridgeRoot + argv builders are pure and reject missing roots
     assert.deepEqual(buildProteusExportDesignArgs({ cliPath: 'cli.mjs', project: 'rc.pdsprj', out: 'rc.json' }), [
       'cli.mjs', 'export-design', 'rc.pdsprj', '-o', 'rc.json', '--json',
     ])
+    // --via-proteus goes after -o and before --json; without it argv is unchanged.
+    assert.deepEqual(buildProteusExportDesignArgs({ cliPath: 'cli.mjs', project: 'rc.pdsprj', viaProteus: true }), [
+      'cli.mjs', 'export-design', 'rc.pdsprj', '--via-proteus', '--json',
+    ])
+    assert.deepEqual(
+      buildProteusExportDesignArgs({ cliPath: 'cli.mjs', project: 'rc.pdsprj', out: 'rc.json', viaProteus: true }),
+      ['cli.mjs', 'export-design', 'rc.pdsprj', '-o', 'rc.json', '--via-proteus', '--json'],
+    )
+    assert.deepEqual(
+      buildProteusExportDesignArgs({ cliPath: 'cli.mjs', project: 'rc.pdsprj', out: 'rc.json', viaProteus: false }),
+      ['cli.mjs', 'export-design', 'rc.pdsprj', '-o', 'rc.json', '--json'],
+    )
     assert.deepEqual(
       buildProteusLibraryArgs({ cliPath: 'cli.mjs', action: 'search', query: '80C51', limit: 5 }),
       ['cli.mjs', 'library', 'search', '80C51', '--limit', '5', '--json'],
@@ -268,6 +280,27 @@ test('schematic bridge commands parse JSON, keep verify mismatch reports, and va
     assert.equal(exported.design.schema, 'proteus811.design.v1')
     assert.deepEqual(calls.at(-1).slice(2), ['export-design', 'rc.pdsprj', '--json'])
 
+    // --via-proteus: connectivity-only design JSON exported from the native SDF netlist.
+    const exportedViaSdf = await exportProteusDesignViaBridge({
+      overrideDir: fake.root,
+      project: 'opaque.pdsprj',
+      viaProteus: true,
+      run: runner({
+        ok: true,
+        source: 'sdf-netlist',
+        project: 'D:/tmp/opaque.pdsprj',
+        design: { schema: 'proteus811.design.v1', title: 'opaque', parts: [{ ref: 'R1', device: 'RES' }], nets: [], terminals: [] },
+        stats: { parts: 1, nets: 0, terminals: 0, pins: 1 },
+        layout: null,
+        warnings: ['SDF 缺少器件库信息'],
+      }),
+    })
+    assert.equal(exportedViaSdf.ok, true)
+    assert.equal(exportedViaSdf.source, 'sdf-netlist')
+    assert.equal(exportedViaSdf.layout, null)
+    assert.equal(exportedViaSdf.warnings.length, 1)
+    assert.deepEqual(calls.at(-1).slice(2), ['export-design', 'opaque.pdsprj', '--via-proteus', '--json'])
+
     // A sheet that cannot be decoded must say so and point at image understanding.
     const unreadable = await exportProteusDesignViaBridge({
       overrideDir: fake.root,
@@ -287,6 +320,29 @@ test('schematic bridge commands parse JSON, keep verify mismatch reports, and va
     assert.equal(unreadable.nextStep, 'image-understanding')
     assert.match(unreadable.instruction, /图片理解/)
     assert.deepEqual(calls.at(-1).slice(2), ['export-design', 'board.pdsprj', '--json'])
+
+    // With viaProteus, a final failure still carries fallback:image + the same
+    // switch instruction, and the optional sdfError from the bridge is passed through.
+    const viaUnreadable = await exportProteusDesignViaBridge({
+      overrideDir: fake.root,
+      project: 'board.pdsprj',
+      viaProteus: true,
+      run: runner('', 1, JSON.stringify({
+        ok: false,
+        error: '无法离线读取原理图: Overlapping recognized object records；SDF 后备失败: 启动 Proteus 超时',
+        code: 'PROJECT_UNREADABLE',
+        fallback: 'image',
+        fallbackHint: '请转向图片理解：截图后粘贴到聊天。',
+        sdfError: '启动 Proteus 超时',
+      })),
+    })
+    assert.equal(viaUnreadable.ok, false)
+    assert.equal(viaUnreadable.code, 'PROJECT_UNREADABLE')
+    assert.equal(viaUnreadable.fallback, 'image')
+    assert.equal(viaUnreadable.sdfError, '启动 Proteus 超时')
+    assert.equal(viaUnreadable.nextStep, 'image-understanding')
+    assert.equal(viaUnreadable.instruction, unreadable.instruction)
+    assert.deepEqual(calls.at(-1).slice(2), ['export-design', 'board.pdsprj', '--via-proteus', '--json'])
 
     // A missing project is not an image-fallback case.
     const missingProject = await exportProteusDesignViaBridge({

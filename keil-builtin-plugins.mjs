@@ -1007,7 +1007,7 @@ const serialPlugin = {
 
 const proteusPlugin = {
   name: 'keil-proteus',
-  description: 'Proteus virtual simulation and schematic compiler (proteus-bridge): offline .pdsprj inspection, isolated-instance simulation with firmware binding and SDF netlist feedback, design JSON -> auto-placed/A*-routed .pdsprj build and SDF connectivity verify, plus direct offline schematic reading with explicit image-understanding fallback.',
+  description: 'Proteus virtual simulation and schematic compiler (proteus-bridge): offline .pdsprj inspection, isolated-instance simulation with firmware binding and SDF netlist feedback, design JSON -> auto-placed/A*-routed .pdsprj build and SDF connectivity verify, direct offline schematic reading, an approval-gated isolated-Proteus SDF netlist fallback (connectivity-only design JSON), and explicit image-understanding fallback.',
   inject: ['tools'],
   Config: {},
   apply(ctx) {
@@ -1148,6 +1148,28 @@ const proteusPlugin = {
         additionalProperties: false,
       },
       execute: guard('readSchematic'),
+    })
+
+    ctx.tools.register({
+      name: 'keil_proteus_read_schematic_via_sdf',
+      description: 'Structured fallback when keil_proteus_read_schematic cannot decode the .pdsprj offline: launches an isolated hidden Proteus instance (project copy, never touches the user desktop or original project), exports the native SDF netlist and converts it into a connectivity-only design JSON (source:"sdf-netlist", layout:null — no coordinates/layout, wiring style or package info; libraries/models may be missing, warnings are returned). Requires user approval because it launches Proteus. If the SDF fallback also fails, the result carries fallback:"image" + an instruction to switch to image understanding (ask the user for a Proteus schematic screenshot pasted into chat, or analyze an attached schematic image) — never guess connections.',
+      parameters: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Path to the existing .pdsprj project to read.' },
+        },
+        required: ['project'],
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const proteus = ctx.proteus
+        if (!proteus || typeof proteus.readSchematic !== 'function') return unavailable()
+        try {
+          return await proteus.readSchematic({ ...(args ?? {}), viaProteus: true })
+        } catch (error) {
+          return { ok: false, error: error?.message || String(error) }
+        }
+      },
     })
   },
 }

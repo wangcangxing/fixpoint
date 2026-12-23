@@ -171,7 +171,7 @@ test('plugin lifecycle: config, inject, disable, duplicate rollback and disposal
   await assert.rejects(() => host.callTool('test_echo', { value: 'hi' }), (error) => error.code === 'HOST_DISPOSED')
 })
 
-test('built-in plugins register 32 tools across 10 plugins and honour config overrides', async () => {
+test('built-in plugins register 33 tools across 10 plugins and honour config overrides', async () => {
   const host = createPluginHost({
     plugins: BUILTIN_PLUGINS,
     config: {
@@ -216,6 +216,7 @@ test('built-in plugins register 32 tools across 10 plugins and honour config ove
     'keil_proteus_build',
     'keil_proteus_verify',
     'keil_proteus_read_schematic',
+    'keil_proteus_read_schematic_via_sdf',
   ])
   for (const tool of host.listTools()) {
     for (const [propName, propSchema] of Object.entries(tool.parameters?.properties ?? {})) {
@@ -521,7 +522,7 @@ test('HTTP: /api/plugins, /api/tools and /api/tools/call use the built-in host',
     assert.equal(list.apiVersion, 1)
     assert.equal(list.counts.plugins, 10)
     assert.equal(list.counts.active, 10)
-    assert.equal(list.counts.tools, 32)
+    assert.equal(list.counts.tools, 33)
     assert.equal(list.plugins.find((plugin) => plugin.name === 'keil-c51-lint').config.maxDiagnostics, 1)
     const buildTool = list.tools.find((tool) => tool.name === 'keil_build')
     assert.equal(buildTool.parameters.properties.project.type, 'string')
@@ -635,7 +636,7 @@ test('packaging engine list includes the new plugin host modules', async () => {
   assert.match(pkg, /'keil-proteus-bridge\.mjs'/)
 })
 
-test('keil-proteus plugin exposes 8 tools backed by injected proteus service and degrades cleanly', async () => {
+test('keil-proteus plugin exposes 9 tools backed by injected proteus service and degrades cleanly', async () => {
   const calls = []
   const fakeProteus = {
     status: async () => {
@@ -673,7 +674,7 @@ test('keil-proteus plugin exposes 8 tools backed by injected proteus service and
       return { ok: true, comparison: { summary: { partsExpected: 2, partsFound: 2, netsMatched: 2 } } }
     },
     readSchematic: async (args) => {
-      calls.push(['readSchematic', args.project])
+      calls.push(['readSchematic', args.project, Boolean(args.viaProteus)])
       if (args.project === 'opaque.pdsprj') {
         return {
           ok: false,
@@ -684,11 +685,23 @@ test('keil-proteus plugin exposes 8 tools backed by injected proteus service and
           instruction: '已转向图片理解',
         }
       }
+      if (args.viaProteus) {
+        return {
+          ok: true,
+          source: 'sdf-netlist',
+          design: { schema: 'proteus811.design.v1', parts: [{ ref: 'R1', device: 'RES' }], nets: [] },
+          stats: { parts: 1, nets: 0, terminals: 0 },
+          layout: null,
+          warnings: ['SDF 缺少器件库信息'],
+        }
+      }
       return {
         ok: true,
+        source: 'project',
         design: { schema: 'proteus811.design.v1', parts: [{ ref: 'R1', device: 'RES' }], nets: [] },
         stats: { parts: 1, nets: 0, terminals: 0 },
         layout: { units: 'native', parts: [] },
+        warnings: [],
       }
     },
   }
@@ -731,6 +744,10 @@ test('keil-proteus plugin exposes 8 tools backed by injected proteus service and
     assert.equal(unreadable.fallback, 'image')
     assert.equal(unreadable.nextStep, 'image-understanding')
     assert.match(unreadable.instruction, /图片理解/)
+    const readViaSdf = await host.callTool('keil_proteus_read_schematic_via_sdf', { project: 'rc.pdsprj' })
+    assert.equal(readViaSdf.ok, true)
+    assert.equal(readViaSdf.source, 'sdf-netlist')
+    assert.equal(readViaSdf.layout, null)
     assert.deepEqual(calls, [
       'status',
       ['inspect', 'board.pdsprj'],
@@ -739,13 +756,15 @@ test('keil-proteus plugin exposes 8 tools backed by injected proteus service and
       ['library', 'search', '80C51', undefined],
       ['build', 'rc.json', 'rc.pdsprj', false, 'RC'],
       ['verify', 'rc.pdsprj', 'rc.json'],
-      ['readSchematic', 'rc.pdsprj'],
-      ['readSchematic', 'opaque.pdsprj'],
+      ['readSchematic', 'rc.pdsprj', false],
+      ['readSchematic', 'opaque.pdsprj', false],
+      ['readSchematic', 'rc.pdsprj', true],
     ])
     // New tools must declare required fields so a missing argument fails at schema validation.
     await assert.rejects(() => host.callTool('keil_proteus_build', {}), (error) => error.code === 'TOOL_ARGS')
     await assert.rejects(() => host.callTool('keil_proteus_verify', { project: 'rc.pdsprj' }), (error) => error.code === 'TOOL_ARGS')
     await assert.rejects(() => host.callTool('keil_proteus_read_schematic', {}), (error) => error.code === 'TOOL_ARGS')
+    await assert.rejects(() => host.callTool('keil_proteus_read_schematic_via_sdf', {}), (error) => error.code === 'TOOL_ARGS')
   } finally {
     host.dispose()
   }
@@ -758,9 +777,29 @@ test('keil-proteus plugin exposes 8 tools backed by injected proteus service and
     const unavailableBuild = await standalone.callTool('keil_proteus_build', { design: 'rc.json' })
     assert.equal(unavailableBuild.ok, false)
     assert.equal(unavailableBuild.code, 'PROTEUS_UNAVAILABLE')
+    const unavailableViaSdf = await standalone.callTool('keil_proteus_read_schematic_via_sdf', { project: 'rc.pdsprj' })
+    assert.equal(unavailableViaSdf.ok, false)
+    assert.equal(unavailableViaSdf.code, 'PROTEUS_UNAVAILABLE')
   } finally {
     standalone.dispose()
   }
+})
+
+test('approval-gated proteus tools stay out of AUTO_APPROVE_TOOLS while offline read stays auto-approved', async () => {
+  const serverSource = await readFile(join(root, 'keil-ide', 'server.mjs'), 'utf8')
+  const match = serverSource.match(/const AUTO_APPROVE_TOOLS = new Set\(\[([\s\S]*?)\]\)/)
+  assert.ok(match, 'AUTO_APPROVE_TOOLS set not found in server.mjs')
+  const autoApproved = match[1]
+  assert.match(autoApproved, /'keil_proteus_read_schematic'/)
+  assert.doesNotMatch(autoApproved, /keil_proteus_read_schematic_via_sdf/)
+  assert.doesNotMatch(autoApproved, /keil_proteus_build/)
+  assert.doesNotMatch(autoApproved, /keil_proteus_verify/)
+  assert.doesNotMatch(autoApproved, /keil_proteus_run/)
+  // The original offline-read prompt rule is kept; the via-SDF fallback rule is appended after it.
+  const readRule = serverSource.indexOf('原理图读取：已有 .pdsprj 优先调用 keil_proteus_read_schematic')
+  const viaSdfRule = serverSource.indexOf('keil_proteus_read_schematic_via_sdf')
+  assert.ok(readRule > 0, 'original schematic-read prompt rule missing')
+  assert.ok(viaSdfRule > readRule, 'via-SDF prompt rule must follow the original rule')
 })
 
 test('keil-serial plugin exposes 5 tools backed by injected serial service and degrades cleanly', async () => {

@@ -29,6 +29,7 @@ const EXPECTED_TOOLS = [
   'keil_proteus_inspect',
   'keil_proteus_library',
   'keil_proteus_read_schematic',
+  'keil_proteus_read_schematic_via_sdf',
   'keil_proteus_run',
   'keil_proteus_status',
   'keil_proteus_verify',
@@ -73,7 +74,7 @@ console.log(`connected; server = ${JSON.stringify(client.getServerVersion())}`)
 const list = await client.listTools()
 const names = list.tools.map((tool) => tool.name).sort()
 check(
-  'tools/list returns all 16 tools',
+  'tools/list returns all 17 tools',
   names.join(',') === EXPECTED_TOOLS.join(','),
   names.join(','),
 )
@@ -91,17 +92,20 @@ const proteusBuildTool = list.tools.find((tool) => tool.name === 'keil_proteus_b
 const proteusVerifyTool = list.tools.find((tool) => tool.name === 'keil_proteus_verify')
 const proteusLibraryTool = list.tools.find((tool) => tool.name === 'keil_proteus_library')
 const proteusReadTool = list.tools.find((tool) => tool.name === 'keil_proteus_read_schematic')
+const proteusReadViaSdfTool = list.tools.find((tool) => tool.name === 'keil_proteus_read_schematic_via_sdf')
 check(
   'proteus build/verify/read tools declare their required schemas',
   JSON.stringify(proteusBuildTool?.inputSchema?.required) === '["design"]' &&
     JSON.stringify(proteusVerifyTool?.inputSchema?.required) === '["project","design"]' &&
     JSON.stringify(proteusLibraryTool?.inputSchema?.required) === '["action"]' &&
-    JSON.stringify(proteusReadTool?.inputSchema?.required) === '["project"]',
+    JSON.stringify(proteusReadTool?.inputSchema?.required) === '["project"]' &&
+    JSON.stringify(proteusReadViaSdfTool?.inputSchema?.required) === '["project"]',
   JSON.stringify({
     build: proteusBuildTool?.inputSchema?.required,
     verify: proteusVerifyTool?.inputSchema?.required,
     library: proteusLibraryTool?.inputSchema?.required,
     read: proteusReadTool?.inputSchema?.required,
+    readViaSdf: proteusReadViaSdfTool?.inputSchema?.required,
   }),
 )
 

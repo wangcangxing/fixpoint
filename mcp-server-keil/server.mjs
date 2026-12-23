@@ -43,7 +43,7 @@ import {
 import { createSerialMonitor, getSerialStatus } from '../keil-serial-monitor.mjs'
 
 const SERVER_NAME = 'keil-c51'
-const SERVER_VERSION = '0.4.0'
+const SERVER_VERSION = '0.5.0'
 
 /** Core `run` contract implemented over node:child_process (non-blocking). */
 function run(argv, opts = {}) {
@@ -365,6 +365,32 @@ server.registerTool(
       return jsonResult(value)
     } catch (error) {
       return errorResult('keil_proteus_read_schematic', error)
+    }
+  },
+)
+
+server.registerTool(
+  'keil_proteus_read_schematic_via_sdf',
+  {
+    title: 'Read a Proteus schematic via isolated-Proteus SDF fallback',
+    description:
+      'Structured fallback when keil_proteus_read_schematic cannot decode the .pdsprj offline: launches an isolated hidden Proteus ' +
+      'instance (project copy, never touches the user desktop or original project), exports the native SDF netlist and converts it ' +
+      'into a connectivity-only design JSON (schema proteus811.design.v1: parts / nets / terminals) with source="sdf-netlist", ' +
+      'layout=null (no coordinates/layout or wiring style) and possibly missing library/model info; warnings are returned. ' +
+      'Side effects: launches a real hidden Proteus process. If the SDF fallback also fails, the result is isError with ' +
+      'fallback="image" and an instruction to switch to image understanding (ask the user for a schematic screenshot or analyze an attached image).',
+    inputSchema: {
+      project: z.string().describe('Path to the existing .pdsprj project to read.'),
+    },
+  },
+  async ({ project } = {}) => {
+    try {
+      const value = await exportProteusDesignViaBridge({ project, viaProteus: true, run })
+      if (value?.ok === false) return failedResult(JSON.stringify(value, null, 2))
+      return jsonResult(value)
+    } catch (error) {
+      return errorResult('keil_proteus_read_schematic_via_sdf', error)
     }
   },
 )

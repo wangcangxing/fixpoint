@@ -886,7 +886,7 @@ async function getPluginHost(settings) {
             exe: exe ? String(exe).trim() : undefined,
           })
         },
-        readSchematic: async ({ project, out } = {}) => {
+        readSchematic: async ({ project, out, viaProteus } = {}) => {
           const cfg = latestSettings?.proteus ?? {}
           const clean = String(project ?? '').trim()
           if (!clean) return { ok: false, code: 'INVALID_INPUT', error: '需要提供 project（.pdsprj 路径）' }
@@ -894,6 +894,7 @@ async function getPluginHost(settings) {
             overrideDir: cfg.bridgeDir ?? '',
             project: clean,
             out: out ? String(out).trim() : undefined,
+            viaProteus: Boolean(viaProteus),
           })
         },
         run: async ({ project, firmware, mcu, seconds, log, netlist, screenshot, workdir, exe } = {}) => {
@@ -1038,6 +1039,7 @@ const C51_SYSTEM_PROMPT = [
   '- 常用 SFR 由 <reg51.h> 提供（P0~P3、TMOD、TH0/TL0、SCON、IE、IP…）；sbit 只能定义在 SFR 的位上。',
   '- 带 [当前器件] / [器件库] 标签的 ROM/RAM/头文件/SFR 来自本机 Keil 器件库，以此为准；库里没有的型号（如 STC 系列）不要编造参数，说明不确定并建议兼容型号（如 AT89C52）。',
   '原理图读取：已有 .pdsprj 优先调用 keil_proteus_read_schematic 直接离线读取结构（parts/nets/terminals）；若结果 fallback="image"（或 code="PROJECT_UNREADABLE"），必须明确告诉用户「工程无法离线读取，已转向图片理解」，并请用户把 Proteus 原理图截图粘贴/拖入聊天，或直接分析消息中已附的原理图图片；不要猜测被遮挡/缺失的连接。',
+  '原理图结构化后备（需审批）：若 keil_proteus_read_schematic 离线读取失败且用户需要可编辑的结构化网表，先征得用户同意再调用 keil_proteus_read_schematic_via_sdf——它会启动隔离隐藏 Proteus 导出原生 SDF 网表并返回仅连通性的设计 JSON（source="sdf-netlist"，无坐标/封装，可能缺 library/模型信息，layout 为 null）；若用户不同意，或该工具仍失败并返回 fallback="image"，继续走截图图片理解路径（请用户粘贴/拖入 Proteus 原理图截图），不要猜测连接。',
   '回答要求：简洁、可执行；给出代码修改时用一个 ```c 代码块输出**完整文件内容**，并在代码块**外面**、紧挨代码块上一行写 `FILE: <绝对路径>`——**绝对不要把 `FILE:` 写进代码块里面**（它会被当成代码写进文件）。',
 ].join('\n')
 
