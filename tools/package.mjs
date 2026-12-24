@@ -63,6 +63,7 @@ const ENGINES = [
   'keil-vboard.mjs',
   'keil-schematic.mjs',
   'keil-logger.mjs',
+  'keil-netnode-bridge.mjs',
   'keil-updater.mjs',
   'keil-search.mjs',
   'keil-project-ops.mjs',

@@ -18,6 +18,7 @@
 | --- | --- | --- |
 | [universal-flasher](https://github.com/wangcangxing/universal-flasher) | 独立仓库 | 多芯片烧录与串口监视器（6 种模式：`c51 / stm32-swd / stm32-isp / esp / wch / avr`，含 CLI 与 10 工具 MCP） |
 | [proteus-bridge](https://github.com/wangcangxing/proteus-bridge) | 独立仓库 | Proteus `.pdsprj` 解析、网表检查与隔离仿真自动化桥接（CLI + MCP） |
+| [Netnode](https://github.com/wangcangxing/netnode) | 独立仓库 | 独立零依赖 Proteus 风格经典原理图 EDA 与 8051 电路仿真器（30 器件、5 预设、4 通道逻辑分析仪、CLI + 8 工具 MCP） |
 | [mcp-server-keil](./mcp-server-keil/) | 本仓库内置（`v0.5.0`） | 面向 Claude / Cursor / Antigravity 等外部客户端的 17 工具 stdio MCP 服务器 |
 
 > 本机可选 BYOK 外部工具（不随安装包分发）：Keil C51（`UV4.exe` / `UV4.cdb` / `UVSC64.dll`）、SDCC、stcgal、Proteus 8 Professional。
@@ -42,7 +43,12 @@
 - **闭环流水线**：`inspect → build（UV4）→ artifact（hex 大小/SHA-256）→ flash（universal-flasher）→ 串口采集 → 回读校验（不一致时用 BL51 `.m51`/`.map` 定位到函数/变量符号与偏移）→ Proteus 虚拟仿真与 SDF 网表分析`，默认 dry-run，真实写硬件需人工触发；运行历史落盘可查（见下）
 - **多模式烧录与回读**：通过同级仓库 [universal-flasher](https://github.com/wangcangxing/universal-flasher) 的 CLI 支持 6 种模式（`c51 / stm32-swd / stm32-isp / esp / wch / avr`），其中 `stm32-swd / stm32-isp / esp / avr` 支持回读校验；STC 8051 仍保留本机 stcgal 专用烧录弹层。烧录弹窗支持**按通道动态联动**（SWD 探针与基址、WCH USB/串口传输方式、ESP/AVR 独立安全提示与默认波特率）及按通道判定的串口占用互斥锁
 - **串口监视与 Proteus 仿真**：串口开关/读取/发送/状态（真 COM 口）；通过同级仓库 [proteus-bridge](https://github.com/wangcangxing/proteus-bridge) 在隔离隐藏的 Proteus 实例上跑 `.pdsprj` 仿真、绑定固件、导出 Simulation Log 与 SDF 网表并分析（单节点网络、重复节点、未接入器件、MCU 引脚）；并支持**自动摆放元器件与自动布线**：把电路设计 JSON（schema `proteus811.design.v1`：parts / nets / terminals）离线编译为真实 `.pdsprj`（按符号真实外框摆放 + A* 迷宫布线：导线/干线/标签），再用真实 Proteus 导出 SDF 网表按连通性校验（短路 / 开路 / 缺引脚）；并支持**逆向直接读工程**（`keil_proteus_read_schematic`：`.pdsprj` → 可构建的 design JSON + 布局参考）；离线读不出来且用户需要结构化网表时，经用户审批可调用 `keil_proteus_read_schematic_via_sdf`（启动隔离隐藏 Proteus 导出原生 SDF 网表 → 仅连通性 design JSON，无坐标/封装）；仍读不出来时显式返回 `fallback:"image"` 并转向**图片理解**（让用户把 Proteus 原理图截图粘贴/拖入聊天，由模型直接看图分析）
-- **插件系统（DSH / Cordis 风格）**：插件 = 带 `name / inject / Config / apply` 的 ESM 模块，通过 `ctx.tools.register` 注册统一工具；内置 **10 个插件共 33 个工具**（编译器、C51 lint、内存映射、定时器、SFR 速查、流水线、工作区文件读写、UVSOCK 调试、串口、Proteus），`GET /api/plugins` / `/api/tools`，`POST /api/tools/call`；配置声明与校验、禁用与错误回滚、外部插件 opt-in（见下）
+- **内置零依赖 `fp51` 工具链**：自研净室 C51 预处理器、解析器、代码生成器、双趟 MCS-51 汇编器、Intel HEX 编解码器与 255 指令 CPU/外设仿真器（`fp51/` + `keil-fp51.mjs`）；无 Keil / SDCC 时 `compiler: 'auto'` 自动回退至 `fp51`，7 组程序与本机 Keil `UV4.exe` 差分一致。
+- **虚拟开发板（Virtual Board）**：基于 `fp51` 仿真器的 `keil-vboard.mjs` + `/api/vboard/*` + `#vboard-modal` 弹窗，提供 8× LED、4× 按键、4 位共阳/共阴数码管、HD44780 LCD1602、UART 终端、引脚波形与寄存器实时面板，并暴露 7 个 `vboard_*` AI 工具。
+- **嵌入式经典原理图编辑器**：基于 `keil-schematic.mjs` + `/api/schematic/*` + `#schematic-modal` 弹窗，支持 13 种经典器件（含 `JUNCTION` 节点）、6 态网表求解（`H/L/WH/WL/Z/X`）、实时 ERC、**手动正交折点布线**、**T 型节点原子拆线与撤销/重做**、`.fpcir.json` 工作区受限存取，以及 6 个 `schematic_*` AI 工具。
+- **运行与错误日志**：零依赖 JSONL 循环缓冲日志（`keil-logger.mjs`，默认 `~/.keil-ai/logs/fixpoint.log`，支持 `FIXPOINT_LOG_FILE` 覆盖与 1 MB 轮转），自动采集 Electron 主进程崩溃/控制台告警与错误、服务端 `4xx`/`5xx` 与未捕获异常、前端全局错误与失败请求，并提供底部「日志 / Logs」页签（过滤、刷新、复制、清空、红点计数）及 `/api/logs*` 接口。
+- **Netnode 无头桥接**：通过 `keil-netnode-bridge.mjs` 与 `/api/netnode/{status,run,compile-run}` 无头调用同级 [Netnode](https://github.com/wangcangxing/netnode) CLI 仿真 `.hex` 或 C51 源码（不弹 GUI，缺席时优雅降级）。
+- **插件系统（DSH / Cordis 风格）**：插件 = 带 `name / inject / Config / apply` 的 ESM 模块，通过 `ctx.tools.register` 注册统一工具；内置 **12 个插件共 46 个工具**（编译器、C51 lint、内存映射、定时器、SFR 速查、流水线、工作区文件读写、UVSOCK 调试、串口、Proteus、虚拟开发板、经典原理图），`GET /api/plugins` / `/api/tools`，`POST /api/tools/call`；配置声明与校验、禁用与错误回滚、外部插件 opt-in（见下）
 - **MCP 出口**：独立的 `mcp-server-keil/`（stdio MCP，v0.5.0，17 个工具）暴露编译、流水线、Proteus 仿真与原理图编译/读取、串口能力，与主应用共用同一份引擎实现
 - **备份**：写文件前自动备份，备份目录可自定义（允许放在工程之外）
 
@@ -75,8 +81,8 @@ export function apply(ctx, config) {     // 同步 apply
 - **停用**：`settings.plugins.disabled: ["keil-pipeline"]`。
 - **外部插件默认关闭**：`settings.plugins.loadExternal: true` 时才加载 `~/.keil-ai/plugins/*.mjs`（及 `plugins.dirs`）；**不会自动扫描工程目录**（打开别人的 `.uvproj` 不应执行任意 JS）。
 - **HTTP 接口**：`GET /api/plugins`（插件状态、配置值、`configSchema`、工具目录）、`GET /api/tools?plugin=`、`POST /api/tools/call` `{ "name": "keil_lint_c51", "args": { "source": "..." } }`。改 `settings.plugins` 后下一次请求自动重建宿主。
-- **内置插件**（`keil-builtin-plugins.mjs`，10 个插件 / 33 个工具）：`keil-build`（`keil_build` / `keil_doctor`）、`keil-c51-lint`（`keil_lint_c51`）、`keil-memory-map`（`keil_memory_map`）、`keil-timer-calc`（`keil_timer_calc`）、`keil-sfr-lookup`（`keil_sfr_lookup`）、`keil-pipeline`（`keil_pipeline_run` / `keil_pipeline_history`）、`keil-workspace`（`keil_read_file` / `keil_write_file` / `keil_patch_file` / `keil_grep`）、`keil-debug`（7 个 UVSOCK 调试工具）、`keil-serial`（`keil_serial_status` / `keil_serial_open` / `keil_serial_read` / `keil_serial_send` / `keil_serial_close`）、`keil-proteus`（`keil_proteus_status` / `keil_proteus_inspect` / `keil_proteus_run` / `keil_proteus_design_validate` / `keil_proteus_library` / `keil_proteus_build` / `keil_proteus_verify` / `keil_proteus_read_schematic` / `keil_proteus_read_schematic_via_sdf`）。`keil-build` 与 `dsh-plugin-keil`、`mcp-server-keil` 同名同契约；devtools 弹窗的「插件与工具 → 查看」直接展示宿主目录。
-- **打包注意**：新增共享模块必须加入 `tools/package.mjs` 的 `ENGINES`（`keil-plugin-host.mjs`、`keil-builtin-plugins.mjs` 以及本轮新增的 `keil-symbol-locate.mjs`、`keil-serial-capture.mjs`、`keil-netlist-analyze.mjs`、`keil-pipeline-history.mjs`、`keil-pipeline-loop.mjs` 均已加入，当前 `engines=43`）。
+- **内置插件**（`keil-builtin-plugins.mjs`，12 个插件 / 46 个工具）：`keil-build`（`keil_build` / `keil_doctor`）、`keil-c51-lint`（`keil_lint_c51`）、`keil-memory-map`（`keil_memory_map`）、`keil-timer-calc`（`keil_timer_calc`）、`keil-sfr-lookup`（`keil_sfr_lookup`）、`keil-pipeline`（`keil_pipeline_run` / `keil_pipeline_history`）、`keil-workspace`（`keil_read_file` / `keil_write_file` / `keil_patch_file` / `keil_grep`）、`keil-debug`（7 个 UVSOCK 调试工具）、`keil-serial`（`keil_serial_status` / `keil_serial_open` / `keil_serial_read` / `keil_serial_send` / `keil_serial_close`）、`keil-proteus`（9 个工具）、`keil-vboard`（7 个工具：`vboard_load` / `vboard_run` / `vboard_step` / `vboard_state` / `vboard_press_key` / `vboard_send_uart` / `vboard_read_lcd`）、`keil-schematic`（6 个工具：`schematic_get` / `schematic_set` / `schematic_add_wire` / `schematic_compile_run` / `schematic_interact` / `schematic_erc`）。`keil-build` 与 `dsh-plugin-keil`、`mcp-server-keil` 同名同契约；devtools 弹窗的「插件与工具 → 查看」直接展示宿主目录。
+- **打包注意**：新增共享模块必须加入 `tools/package.mjs` 的 `ENGINES`（已含 `fp51/` 目录及 `keil-fp51.mjs`、`keil-vboard.mjs`、`keil-schematic.mjs`、`keil-logger.mjs`、`keil-netnode-bridge.mjs` 等，当前 `engines=48`）。
 
 ## 闭环流水线与硬件桥接
 
@@ -142,7 +148,7 @@ assets/              图标
 
 开发模式：`cd keil-ide && pnpm dev` → 浏览器打开 http://127.0.0.1:4870/
 
-改完代码跑 `npm run check`（或 `node tools/run-checks.mjs`）：语法层 `node --check` 全部自有 `.mjs`，单元层跑 `keil-ide/verify/*-unit.mjs`（纯 Node、不需要 Keil 或密钥），静态约定层守几条历史坑（Monaco loader、CSP、密钥脱敏、HTML 开闭平衡）。CI 里同一命令。当前基线：**74 passed, 0 failed, 0 warnings**。
+改完代码跑 `npm run check`（或 `node tools/run-checks.mjs`）：语法层 `node --check` 全部自有 `.mjs`，单元层跑 `keil-ide/verify/*-unit.mjs`（纯 Node、不需要 Keil 或密钥），静态约定层守几条历史坑（Monaco loader、CSP、密钥脱敏、HTML 开闭平衡）。CI 里同一命令。当前基线：**85 passed, 0 failed, 0 warnings**。
 
 不碰真实硬件的虚拟端到端验收（可选 `--no-proteus`、`--keep`）：
 
@@ -176,7 +182,7 @@ npx electron-builder@25 --prepackaged build/dist-packager/Fixpoint-win32-x64 `
   --config tools/electron-builder.json --win nsis --x64
 ```
 
-- `tools/package.mjs` 的 `ENGINES` 已加入本轮新引擎（`keil-symbol-locate.mjs`、`keil-serial-capture.mjs`、`keil-netlist-analyze.mjs`、`keil-pipeline-history.mjs`、`keil-pipeline-loop.mjs`），当前 stage 输出 `engines=43`，重跑正常；`build/app` 已刷新暂存。
+- `tools/package.mjs` 的 `ENGINES` 已加入本轮新引擎（`keil-fp51.mjs`、`keil-vboard.mjs`、`keil-schematic.mjs`、`keil-logger.mjs`、`keil-netnode-bridge.mjs` 并递归复制 `fp51/`），当前 stage 输出 `engines=48`，重跑正常；`build/app` 已刷新暂存。
 - 当前最新安装包为 `Fixpoint-Setup-0.4.0.exe`（已发布至 [GitHub Releases](https://github.com/wangcangxing/fixpoint/releases/tag/v0.4.0)，附 `.blockmap` 与 `latest.yml`）；本地如需重建，按上方两步执行即可。
 
 ## 已知边界

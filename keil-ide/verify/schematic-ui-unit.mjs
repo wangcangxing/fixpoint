@@ -387,6 +387,30 @@ test('schematic-ui.js: manual wire bend waypoints, Backspace/right-click/Esc can
   assert.equal(prevented, true)
   assert.equal(st.wireFrom, null)
   assert.equal(st.wireWaypoints.length, 0)
+
+  // Single-bend adaptive elbow: H-incoming -> V-first then H preserves manual bend
+  const oneBendHV = sch.buildWirePoints(
+    { x: 240, y: 140 },
+    [{ x: 160, y: 140 }],
+    { x: 240, y: 180 },
+  )
+  assert.deepEqual(JSON.parse(JSON.stringify(oneBendHV)), [
+    { x: 240, y: 140 },
+    { x: 160, y: 140 },
+    { x: 160, y: 180 },
+    { x: 240, y: 180 },
+  ])
+  const oneBendVH = sch.buildWirePoints(
+    { x: 100, y: 100 },
+    [{ x: 100, y: 200 }],
+    { x: 180, y: 100 },
+  )
+  assert.deepEqual(JSON.parse(JSON.stringify(oneBendVH)), [
+    { x: 100, y: 100 },
+    { x: 100, y: 200 },
+    { x: 180, y: 200 },
+    { x: 180, y: 100 },
+  ])
 })
 
 test('schematic-ui.js: T-junction split (wire->pin & pin->wire), Esc leaves zero orphan junctions, atomic undo/redo, and dot render', async () => {

@@ -67,6 +67,7 @@ import { handleProteusRoute } from './routes/proteus-routes.mjs'
 import { handleVboardRoute } from './routes/vboard-routes.mjs'
 import { handleSchematicRoute } from './routes/schematic-routes.mjs'
 import { handleLogsRoute } from './routes/logs-routes.mjs'
+import { handleNetnodeRoute } from './routes/netnode-routes.mjs'
 import { getSharedLogger } from '../keil-logger.mjs'
 import { normalizeProjectKey, readTargetOptions } from '../keil-project-ops.mjs'
 import { createPluginHost, loadExternalPlugins } from '../keil-plugin-host.mjs'
@@ -2684,6 +2685,8 @@ const POST_ROUTES = new Set([
   '/api/schematic/open',
   '/api/logs/client',
   '/api/logs/clear',
+  '/api/netnode/run',
+  '/api/netnode/compile-run',
 ])
 
 /** API routing. */
@@ -3911,6 +3914,8 @@ async function handleApi(req, res, url) {
   if (await handleSchematicRoute({ req, res, url, settings, readBody, sendJson })) return
 
   if (await handleLogsRoute({ req, res, url, readBody, sendJson })) return
+
+  if (await handleNetnodeRoute({ req, res, url, settings, readBody, sendJson })) return
 
   if (await handleSerialRoute({
     req,

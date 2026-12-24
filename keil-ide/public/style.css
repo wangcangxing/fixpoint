@@ -2213,7 +2213,12 @@ footer.problems.showing-logs {
   gap: 5px;
   min-width: 0;
 }
-#log-filter {
+#log-filter,
+.logs-toolbar .cselect-btn {
+  width: auto;
+  min-width: 88px;
+  max-width: 130px;
+  flex: 0 0 auto;
   height: 24px;
   padding: 1px 6px;
   font-family: var(--font-mono);

@@ -255,43 +255,96 @@ const PART_PIN_SETS = Object.fromEntries(
 function buildLcd1602Preset() {
   const components = [
     { id: 'U1', type: 'AT89C51', x: 260, y: 60, rotation: 0, props: { label: 'U1' } },
-    { id: 'VCC1', type: 'VCC', x: 520, y: 20, rotation: 0, props: { label: 'VCC' } },
+    { id: 'VCC1', type: 'VCC', x: 540, y: 0, rotation: 0, props: { label: 'VCC' } },
     { id: 'GND1', type: 'GND', x: 180, y: 540, rotation: 0, props: { label: 'GND' } },
     { id: 'D1', type: 'LED', x: 140, y: 80, rotation: 0, props: { color: 'green', label: 'D1' } },
     { id: 'R_LED', type: 'RESISTOR', x: 40, y: 80, rotation: 0, props: { ohms: 330, label: 'R_LED' } },
     { id: 'VCC2', type: 'VCC', x: 0, y: 20, rotation: 0, props: { label: 'VCC' } },
     { id: 'TERM1', type: 'UART_TERM', x: 80, y: 300, rotation: 0, props: { label: 'TERM1' } },
-    { id: 'VCC_PU', type: 'VCC', x: 640, y: 20, rotation: 0, props: { label: 'VCC' } },
-    { id: 'LCD1', type: 'LCD1602', x: 800, y: 140, rotation: 0, props: { label: 'LCD1' } },
+    // Place LCD1 horizontally aligned with U1.P0.0..7 and pull-up bank below LCD1
+    // with dedicated VCC_PU bus at x=900 (60px right of RP0..RP7) so zero labels overlap the rail.
+    { id: 'LCD1', type: 'LCD1602', x: 760, y: 60, rotation: 0, props: { label: 'LCD1' } },
+    { id: 'VCC_PU', type: 'VCC', x: 880, y: 320, rotation: 0, props: { label: 'VCC' } },
   ]
   const wires = [
-    { id: 'w_vcc', from: { comp: 'U1', pin: 'VCC' }, to: { comp: 'VCC1', pin: 'OUT' }, points: [] },
-    { id: 'w_gnd', from: { comp: 'U1', pin: 'GND' }, to: { comp: 'GND1', pin: 'OUT' }, points: [] },
+    {
+      id: 'w_vcc',
+      from: { comp: 'U1', pin: 'VCC' },
+      to: { comp: 'VCC1', pin: 'OUT' },
+      points: [{ x: 500, y: 100 }, { x: 560, y: 100 }, { x: 560, y: 40 }],
+      manual: true,
+    },
+    {
+      id: 'w_gnd',
+      from: { comp: 'U1', pin: 'GND' },
+      to: { comp: 'GND1', pin: 'OUT' },
+      points: [{ x: 260, y: 500 }, { x: 200, y: 500 }, { x: 200, y: 540 }],
+      manual: true,
+    },
     { id: 'w_led_k', from: { comp: 'U1', pin: 'P1.0' }, to: { comp: 'D1', pin: 'K' }, points: [] },
     { id: 'w_led_a', from: { comp: 'D1', pin: 'A' }, to: { comp: 'R_LED', pin: '2' }, points: [] },
     { id: 'w_led_v', from: { comp: 'R_LED', pin: '1' }, to: { comp: 'VCC2', pin: 'OUT' }, points: [] },
     { id: 'w_txd', from: { comp: 'U1', pin: 'P3.1' }, to: { comp: 'TERM1', pin: 'RXD' }, points: [] },
     { id: 'w_rxd', from: { comp: 'U1', pin: 'P3.0' }, to: { comp: 'TERM1', pin: 'TXD' }, points: [] },
-    { id: 'w_rs', from: { comp: 'U1', pin: 'P2.0' }, to: { comp: 'LCD1', pin: 'RS' }, points: [] },
-    { id: 'w_rw', from: { comp: 'U1', pin: 'P2.1' }, to: { comp: 'LCD1', pin: 'RW' }, points: [] },
-    { id: 'w_e', from: { comp: 'U1', pin: 'P2.2' }, to: { comp: 'LCD1', pin: 'E' }, points: [] },
+    {
+      id: 'w_rs',
+      from: { comp: 'U1', pin: 'P2.0' },
+      to: { comp: 'LCD1', pin: 'RS' },
+      points: [{ x: 500, y: 320 }, { x: 680, y: 320 }, { x: 680, y: 80 }, { x: 760, y: 80 }],
+      manual: true,
+    },
+    {
+      id: 'w_rw',
+      from: { comp: 'U1', pin: 'P2.1' },
+      to: { comp: 'LCD1', pin: 'RW' },
+      points: [{ x: 500, y: 340 }, { x: 700, y: 340 }, { x: 700, y: 100 }, { x: 760, y: 100 }],
+      manual: true,
+    },
+    {
+      id: 'w_e',
+      from: { comp: 'U1', pin: 'P2.2' },
+      to: { comp: 'LCD1', pin: 'E' },
+      points: [{ x: 500, y: 360 }, { x: 720, y: 360 }, { x: 720, y: 120 }, { x: 760, y: 120 }],
+      manual: true,
+    },
   ]
 
-  // Staggered 10k pull-ups on P0.0..P0.7 to avoid bounding-box overlap on the 20px grid
   for (let i = 0; i < 8; i += 1) {
     const rid = `RP${i}`
+    const ry = 380 + i * 40
+    const pinY = ry + 20
+    const dataY = 140 + i * 20
+    const laneX = 520 + i * 20
     components.push({
       id: rid,
       type: 'RESISTOR',
-      x: i % 2 === 0 ? 540 : 640,
-      y: 120 + i * 20,
+      x: 760,
+      y: ry,
       rotation: 0,
       props: { ohms: 10000, label: rid },
     })
     wires.push(
-      { id: `w_d${i}`, from: { comp: 'U1', pin: `P0.${i}` }, to: { comp: 'LCD1', pin: `D${i}` }, points: [] },
-      { id: `w_rp${i}_1`, from: { comp: 'U1', pin: `P0.${i}` }, to: { comp: rid, pin: '1' }, points: [] },
-      { id: `w_rp${i}_2`, from: { comp: rid, pin: '2' }, to: { comp: 'VCC_PU', pin: 'OUT' }, points: [] },
+      {
+        id: `w_d${i}`,
+        from: { comp: 'U1', pin: `P0.${i}` },
+        to: { comp: 'LCD1', pin: `D${i}` },
+        points: [{ x: 500, y: dataY }, { x: 760, y: dataY }],
+        manual: true,
+      },
+      {
+        id: `w_rp${i}_1`,
+        from: { comp: 'U1', pin: `P0.${i}` },
+        to: { comp: rid, pin: '1' },
+        points: [{ x: 500, y: dataY }, { x: laneX, y: dataY }, { x: laneX, y: pinY }, { x: 760, y: pinY }],
+        manual: true,
+      },
+      {
+        id: `w_rp${i}_2`,
+        from: { comp: rid, pin: '2' },
+        to: { comp: 'VCC_PU', pin: 'OUT' },
+        points: [{ x: 840, y: pinY }, { x: 900, y: pinY }, { x: 900, y: 360 }],
+        manual: true,
+      },
     )
   }
 

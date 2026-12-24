@@ -71,6 +71,28 @@ test('SCHEMATIC_PARTS (13 parts, 20px grid, authentic DIP-40 pins), presets (zer
     assert.deepEqual(JSON.parse(JSON.stringify(snap)), snap)
     assert.deepEqual(snap.erc, [], `Preset ${name} had unexpected ERC: ${JSON.stringify(snap.erc)}`)
 
+    const compsById = new Map(preset.components.map((c) => [c.id, c]))
+    const snap20 = (v) => Math.round(v / 20) * 20
+    const pinPos = (c, pinName) => {
+      const p = SCHEMATIC_PARTS[c.type].pins.find((x) => x.name === pinName)
+      return { x: c.x + p.x, y: c.y + p.y }
+    }
+    const route = (a, b) => {
+      if (a.x === b.x || a.y === b.y) return [a, b]
+      const midX = snap20((a.x + b.x) / 2)
+      return [a, { x: midX, y: a.y }, { x: midX, y: b.y }, b]
+    }
+    const segHitsRect = (a, b, r) => {
+      if (a.x === b.x) {
+        const y0 = Math.min(a.y, b.y)
+        const y1 = Math.max(a.y, b.y)
+        return a.x > r.x && a.x < r.x + r.w && y1 > r.y && y0 < r.y + r.h
+      }
+      const x0 = Math.min(a.x, b.x)
+      const x1 = Math.max(a.x, b.x)
+      return a.y > r.y && a.y < r.y + r.h && x1 > r.x && x0 < r.x + r.w
+    }
+
     for (let i = 0; i < preset.components.length; i += 1) {
       const a = preset.components[i]
       const da = SCHEMATIC_PARTS[a.type]
@@ -79,6 +101,33 @@ test('SCHEMATIC_PARTS (13 parts, 20px grid, authentic DIP-40 pins), presets (zer
         const db = SCHEMATIC_PARTS[b.type]
         const overlaps = a.x < b.x + db.width && a.x + da.width > b.x && a.y < b.y + db.height && a.y + da.height > b.y
         assert.equal(overlaps, false, `Preset ${name}: ${a.id} overlaps ${b.id}`)
+      }
+    }
+
+    for (const w of preset.wires) {
+      const fc = compsById.get(w.from.comp)
+      const tc = compsById.get(w.to.comp)
+      const pFrom = pinPos(fc, w.from.pin)
+      const pTo = pinPos(tc, w.to.pin)
+      const pts = Array.isArray(w.points) && w.points.length >= 2
+        ? w.points
+        : route(pFrom, pTo)
+      assert.deepEqual(pts[0], pFrom, `Preset ${name}: wire ${w.id} start point mismatch`)
+      assert.deepEqual(pts[pts.length - 1], pTo, `Preset ${name}: wire ${w.id} end point mismatch`)
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        assert.ok(
+          pts[i].x === pts[i + 1].x || pts[i].y === pts[i + 1].y,
+          `Preset ${name}: wire ${w.id} segment ${i} is not orthogonal`,
+        )
+        for (const c of preset.components) {
+          if (c.id === w.from.comp || c.id === w.to.comp || c.type === 'JUNCTION') continue
+          const d = SCHEMATIC_PARTS[c.type]
+          assert.equal(
+            segHitsRect(pts[i], pts[i + 1], { x: c.x, y: c.y, w: d.width, h: d.height }),
+            false,
+            `Preset ${name}: wire ${w.id} crosses body of ${c.id} (${c.type})`,
+          )
+        }
       }
     }
   }

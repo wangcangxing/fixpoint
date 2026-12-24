@@ -155,7 +155,13 @@
     const prev = out[out.length - 1]
     if (prev.x === t.x && prev.y === t.y) return
     if (prev.x !== t.x && prev.y !== t.y) {
-      out.push({ x: t.x, y: prev.y })
+      const prevPrev = out.length >= 2 ? out[out.length - 2] : null
+      if (prevPrev && prevPrev.y === prev.y) {
+        // Incoming horizontal leg -> depart vertically (V-first then H) to preserve manual bends
+        out.push({ x: prev.x, y: t.y })
+      } else {
+        out.push({ x: t.x, y: prev.y })
+      }
     }
     out.push(t)
   }
@@ -1744,6 +1750,7 @@
     resetZoom,
     renderSnapshot,
     routeManhattan,
+    buildWirePoints,
     _getState: () => state,
   }
 })()
