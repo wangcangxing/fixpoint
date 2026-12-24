@@ -59,6 +59,7 @@ const ENGINES = [
   'keil-completion-ignore.mjs',
   'keil-compiler.mjs',
   'keil-sdcc.mjs',
+  'keil-fp51.mjs',
   'keil-updater.mjs',
   'keil-search.mjs',
   'keil-project-ops.mjs',
@@ -81,6 +82,13 @@ let copiedDevices = false
 if (await stat(devicesSource).catch(() => null)) {
   await cp(devicesSource, join(stage, 'devices'), { recursive: true })
   copiedDevices = true
+}
+
+const fp51Source = join(root, 'fp51')
+let copiedFp51 = false
+if (await stat(fp51Source).catch(() => null)) {
+  await cp(fp51Source, join(stage, 'fp51'), { recursive: true })
+  copiedFp51 = true
 }
 
 const uvscMcpSource = join(root, 'vendor', 'keil-uvsc-mcp', 'bin', 'KeilUvscMcp.exe')
@@ -136,6 +144,7 @@ console.log(
       rewroteImports: rewrites,
       engines: ENGINES.length,
       copiedDevices,
+      copiedFp51,
       copiedUvscMcp,
       productName: pkg.productName ?? pkg.name,
     },

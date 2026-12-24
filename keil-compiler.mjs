@@ -1,14 +1,16 @@
 /**
  * Compiler Adapter Layer (`keil-ai-loop`).
  *
- * Abstracts Keil C51 (`keil-core.mjs`) and open-source SDCC (`keil-sdcc.mjs`)
- * behind a unified adapter registry while preserving 100% compatibility with
- * `buildProject` and `inspectToolchain`.
+ * Abstracts Keil C51 (`keil-core.mjs`), open-source SDCC (`keil-sdcc.mjs`), and
+ * the built-in clean-room Fixpoint C51 (`keil-fp51.mjs`) behind a unified adapter
+ * registry while preserving 100% compatibility with `buildProject` and
+ * `inspectToolchain`.
  *
  * @module keil-compiler
  */
 import { buildProject, inspectToolchain, resolveUv4 } from './keil-core.mjs'
 import { buildWithSdcc, discoverSdcc } from './keil-sdcc.mjs'
+import { buildWithFp51, discoverFp51 } from './keil-fp51.mjs'
 
 export const COMPILER_ADAPTERS = {
   keil: {
@@ -39,10 +41,24 @@ export const COMPILER_ADAPTERS = {
       return buildWithSdcc(run, options)
     },
   },
+  fp51: {
+    id: 'fp51',
+    name: 'Fixpoint C51 (built-in)',
+    async inspect(run, config = {}, signal) {
+      const info = await discoverFp51(run, config, signal)
+      return {
+        ...info,
+        available: info.status === 'ok',
+      }
+    },
+    async build(run, options = {}) {
+      return buildWithFp51(run, options)
+    },
+  },
 }
 
 /**
- * Look up a concrete compiler adapter by id (`'keil'` | `'sdcc'`).
+ * Look up a concrete compiler adapter by id (`'keil'` | `'sdcc'` | `'fp51'`).
  * Returns `null` when unknown.
  * @param {string} id
  */
@@ -56,20 +72,21 @@ export function getCompilerAdapter(id) {
  * @param {Function} run
  * @param {{uv4Path?: string, sdccPath?: string}} [config]
  * @param {AbortSignal} [signal]
- * @returns {Promise<{keil: object, sdcc: object}>}
+ * @returns {Promise<{keil: object, sdcc: object, fp51: object}>}
  */
 export async function inspectAllCompilers(run, config = {}, signal) {
-  const [keil, sdcc] = await Promise.all([
+  const [keil, sdcc, fp51] = await Promise.all([
     COMPILER_ADAPTERS.keil.inspect(run, config, signal),
     COMPILER_ADAPTERS.sdcc.inspect(run, config, signal),
+    COMPILER_ADAPTERS.fp51.inspect(run, config, signal),
   ])
-  return { keil, sdcc }
+  return { keil, sdcc, fp51 }
 }
 
 /**
- * Compile a project using the selected compiler backend (`'keil'`, `'sdcc'`, or `'auto'`).
+ * Compile a project using the selected compiler backend (`'keil'`, `'sdcc'`, `'fp51'`, or `'auto'`).
  * `'keil'` delegates straight to `buildProject` without changing its output contract.
- * `'auto'` uses Keil C51 when available and falls back to SDCC otherwise.
+ * `'auto'` uses Keil C51 when available, then SDCC, and falls back to built-in `fp51`.
  *
  * @param {Function} run
  * @param {object} [options]
@@ -87,7 +104,7 @@ export async function compileProject(run, options = {}) {
     if (sdccInfo?.sdccPath) {
       return COMPILER_ADAPTERS.sdcc.build(run, rest)
     }
-    throw new Error('Neither Keil UV4.exe nor SDCC compiler was found')
+    return COMPILER_ADAPTERS.fp51.build(run, rest)
   }
 
   const adapter = getCompilerAdapter(requested)

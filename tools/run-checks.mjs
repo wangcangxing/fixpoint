@@ -102,6 +102,7 @@ function runSyntaxLayer() {
 
   const files = [
     ...collectMjs(ROOT, { recursive: false }), // 根目录 *.mjs
+    ...collectMjs(path.join(ROOT, 'fp51')),
     ...collectMjs(path.join(ROOT, 'tools')),
     ...collectMjs(path.join(ROOT, 'keil-ide')),
   ]
