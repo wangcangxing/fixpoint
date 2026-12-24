@@ -171,7 +171,7 @@ test('plugin lifecycle: config, inject, disable, duplicate rollback and disposal
   await assert.rejects(() => host.callTool('test_echo', { value: 'hi' }), (error) => error.code === 'HOST_DISPOSED')
 })
 
-test('built-in plugins register 40 tools across 11 plugins and honour config overrides', async () => {
+test('built-in plugins register 46 tools across 12 plugins and honour config overrides', async () => {
   const host = createPluginHost({
     plugins: BUILTIN_PLUGINS,
     config: {
@@ -179,9 +179,9 @@ test('built-in plugins register 40 tools across 11 plugins and honour config ove
       'keil-timer-calc': { defaultTimerFoscMHz: 11.0592 },
     },
   })
-  assert.equal(host.listPlugins().length, 11)
+  assert.equal(host.listPlugins().length, 12)
   assert.deepEqual(host.listPlugins().map((plugin) => plugin.status), [
-    'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active',
+    'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active',
   ])
   assert.deepEqual(host.listTools().map((tool) => tool.name), [
     'keil_build',
@@ -224,6 +224,12 @@ test('built-in plugins register 40 tools across 11 plugins and honour config ove
     'vboard_press_key',
     'vboard_send_uart',
     'vboard_read_lcd',
+    'schematic_get',
+    'schematic_set',
+    'schematic_add_wire',
+    'schematic_compile_run',
+    'schematic_interact',
+    'schematic_erc',
   ])
   for (const tool of host.listTools()) {
     for (const [propName, propSchema] of Object.entries(tool.parameters?.properties ?? {})) {
@@ -527,9 +533,9 @@ test('HTTP: /api/plugins, /api/tools and /api/tools/call use the built-in host',
     const list = await (await fetch(`${base}/api/plugins`)).json()
     assert.equal(list.ok, true)
     assert.equal(list.apiVersion, 1)
-    assert.equal(list.counts.plugins, 11)
-    assert.equal(list.counts.active, 11)
-    assert.equal(list.counts.tools, 40)
+    assert.equal(list.counts.plugins, 12)
+    assert.equal(list.counts.active, 12)
+    assert.equal(list.counts.tools, 46)
     assert.equal(list.plugins.find((plugin) => plugin.name === 'keil-c51-lint').config.maxDiagnostics, 1)
     const buildTool = list.tools.find((tool) => tool.name === 'keil_build')
     assert.equal(buildTool.parameters.properties.project.type, 'string')
@@ -911,6 +917,42 @@ test('keil-vboard plugin exposes 7 tools backed by shared/injected VirtualBoard'
     const lcd = await host.callTool('vboard_read_lcd', {})
     assert.equal(lcd.ok, true)
     assert.equal(lcd.lcd1602.lines.length, 2)
+  } finally {
+    host.dispose()
+  }
+})
+
+test('keil-schematic plugin exposes 6 tools backed by shared/injected SchematicSimulator', async () => {
+  const host = createPluginHost({ plugins: BUILTIN_PLUGINS })
+  try {
+    const got = await host.callTool('schematic_get', {})
+    assert.equal(got.ok, true)
+    assert.equal(Object.keys(got.parts).length, 12)
+    assert.equal(Object.keys(got.presets).length, 3)
+    const setRes = await host.callTool('schematic_set', { preset: 'button_led' })
+    assert.equal(setRes.ok, true)
+    assert.equal(setRes.snapshot.circuit.name, 'button_led')
+    const wireRes = await host.callTool('schematic_add_wire', {
+      fromComp: 'U1',
+      fromPin: 'P1.1',
+      toComp: 'D1',
+      toPin: 'A',
+    })
+    assert.equal(wireRes.ok, true)
+    const interactRes = await host.callTool('schematic_interact', { id: 'K0', active: true })
+    assert.equal(interactRes.ok, true)
+    assert.equal(interactRes.snapshot.compStates.K0.active, true)
+    const runRes = await host.callTool('schematic_compile_run', {
+      preset: 'blink',
+      source: '#include <reg51.h>\nvoid main(void){ P1 = 0xFE; }\n',
+      language: 'c51',
+      maxCycles: 5000,
+    })
+    assert.equal(runRes.ok, true)
+    assert.equal(runRes.snapshot.compStates.D1.on, true)
+    const ercRes = await host.callTool('schematic_erc', {})
+    assert.equal(ercRes.ok, true)
+    assert.equal(ercRes.count, 0)
   } finally {
     host.dispose()
   }

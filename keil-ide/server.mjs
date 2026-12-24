@@ -65,6 +65,7 @@ import { handleSearchRoute } from './routes/search-routes.mjs'
 import { handleProjectRoute } from './routes/project-routes.mjs'
 import { handleProteusRoute } from './routes/proteus-routes.mjs'
 import { handleVboardRoute } from './routes/vboard-routes.mjs'
+import { handleSchematicRoute } from './routes/schematic-routes.mjs'
 import { normalizeProjectKey, readTargetOptions } from '../keil-project-ops.mjs'
 import { createPluginHost, loadExternalPlugins } from '../keil-plugin-host.mjs'
 import { BUILTIN_PLUGINS } from '../keil-builtin-plugins.mjs'
@@ -2661,6 +2662,15 @@ const POST_ROUTES = new Set([
   '/api/vboard/reset',
   '/api/vboard/key',
   '/api/vboard/uart',
+  '/api/schematic/circuit',
+  '/api/schematic/compile-run',
+  '/api/schematic/run',
+  '/api/schematic/step',
+  '/api/schematic/reset',
+  '/api/schematic/interact',
+  '/api/schematic/uart',
+  '/api/schematic/save',
+  '/api/schematic/open',
 ])
 
 /** API routing. */
@@ -3884,6 +3894,8 @@ async function handleApi(req, res, url) {
   if (await handleProteusRoute({ req, res, url, settings, readProjectInfo, readBody, sendJson })) return
 
   if (await handleVboardRoute({ req, res, url, readBody, sendJson })) return
+
+  if (await handleSchematicRoute({ req, res, url, settings, readBody, sendJson })) return
 
   if (await handleSerialRoute({
     req,

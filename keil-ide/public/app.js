@@ -6890,6 +6890,20 @@ async function boot() {
   }
   if ($('btn-vboard')) $('btn-vboard').onclick = () => globalThis.FixpointVboard?.open()
   if ($('btn-vboard-close')) $('btn-vboard-close').onclick = () => globalThis.FixpointVboard?.close()
+  if (globalThis.FixpointSchematic?.init) {
+    globalThis.FixpointSchematic.init({
+      api,
+      post,
+      t,
+      getCurrentSource: () => ({
+        source: state.editor?.getValue?.() ?? state.current?.text ?? '',
+        file: state.current?.name || 'main.c',
+        path: state.current?.path || '',
+      }),
+    })
+  }
+  if ($('btn-schematic')) $('btn-schematic').onclick = () => globalThis.FixpointSchematic?.open()
+  if ($('btn-schematic-close')) $('btn-schematic-close').onclick = () => globalThis.FixpointSchematic?.close()
   document.addEventListener('click', (event) => {
     const menu = $('tree-context-menu')
     if (menu && !menu.classList.contains('hidden') && !menu.contains(event.target)) {
@@ -6921,6 +6935,11 @@ async function boot() {
       if (!$('proteus-modal').classList.contains('hidden')) closeProteusModal()
       if ($('vboard-modal') && !$('vboard-modal').classList.contains('hidden')) {
         globalThis.FixpointVboard?.close()
+      }
+      if ($('schematic-modal') && !$('schematic-modal').classList.contains('hidden')) {
+        if (!globalThis.FixpointSchematic?.handleEscape?.()) {
+          globalThis.FixpointSchematic?.close()
+        }
       }
     }
   })

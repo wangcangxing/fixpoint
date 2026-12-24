@@ -24,6 +24,7 @@ import { patchWorkspaceFile, readWorkspaceFile, writeWorkspaceFile } from './kei
 import { searchProjectFiles } from './keil-search.mjs'
 import { createUvscClient, discoverUvscMcp } from './keil-uvsc.mjs'
 import { getSharedVirtualBoard } from './keil-vboard.mjs'
+import { SCHEMATIC_PARTS, SCHEMATIC_PRESETS, getSharedSchematicSim } from './keil-schematic.mjs'
 
 const BUILD_CONFIG = {
   uv4Path: {
@@ -1313,6 +1314,169 @@ const vboardPlugin = {
   },
 }
 
+const schematicPlugin = {
+  name: 'keil-schematic',
+  description: 'Clean-room classic Proteus-style 8051 schematic editor & 6-state netlist simulator with live ERC.',
+  inject: ['tools'],
+  Config: {},
+  apply(ctx) {
+    const getSim = () => (typeof ctx.schematic?.getSim === 'function' ? ctx.schematic.getSim() : getSharedSchematicSim())
+
+    ctx.tools.register({
+      name: 'schematic_get',
+      description: 'Get the current schematic circuit snapshot, available parts (12), and built-in presets (3).',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      execute: async () => ({
+        ok: true,
+        snapshot: getSim().getSnapshot(),
+        parts: SCHEMATIC_PARTS,
+        presets: SCHEMATIC_PRESETS,
+      }),
+    })
+
+    ctx.tools.register({
+      name: 'schematic_set',
+      description: 'Replace the active schematic with a built-in preset (blink, button_led, lcd1602_demo) or a .fpcir.json circuit object.',
+      parameters: {
+        type: 'object',
+        properties: {
+          preset: { type: 'string', default: '', description: 'Preset name: blink, button_led, or lcd1602_demo.' },
+          circuit: { type: 'object', description: 'Optional .fpcir.json circuit object (used when preset is empty).' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const sim = getSim()
+        try {
+          if (args.preset && String(args.preset).trim()) {
+            return { ok: true, snapshot: sim.loadPreset(String(args.preset).trim()) }
+          }
+          if (args.circuit && typeof args.circuit === 'object' && !Array.isArray(args.circuit)) {
+            return { ok: true, snapshot: sim.setCircuit(args.circuit) }
+          }
+          return { ok: false, code: 'INVALID_INPUT', error: 'Provide preset name or circuit object.' }
+        } catch (error) {
+          return { ok: false, error: error?.message || String(error) }
+        }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'schematic_add_wire',
+      description: 'Connect two schematic component pins with a new wire and recompute netlist levels + ERC.',
+      parameters: {
+        type: 'object',
+        properties: {
+          fromComp: { type: 'string', description: 'Source component id (e.g. U1).' },
+          fromPin: { type: 'string', description: 'Source pin name (e.g. P1.0).' },
+          toComp: { type: 'string', description: 'Target component id (e.g. D1).' },
+          toPin: { type: 'string', description: 'Target pin name (e.g. K).' },
+          points: {
+            type: 'array',
+            items: { type: 'object' },
+            description: 'Optional orthogonal waypoint array [{ x, y }].',
+          },
+        },
+        required: ['fromComp', 'fromPin', 'toComp', 'toPin'],
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        try {
+          const snapshot = getSim().addWire(
+            { comp: String(args.fromComp), pin: String(args.fromPin) },
+            { comp: String(args.toComp), pin: String(args.toPin) },
+            Array.isArray(args.points) ? args.points : [],
+          )
+          return { ok: true, snapshot }
+        } catch (error) {
+          return { ok: false, error: error?.message || String(error) }
+        }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'schematic_compile_run',
+      description: 'Compile C51 or ASM source with fp51, optionally load a preset circuit, and run the 8051 schematic simulation.',
+      parameters: {
+        type: 'object',
+        properties: {
+          source: { type: 'string', description: 'C51 or MCS-51 assembly source text.' },
+          language: { type: 'string', enum: ['c51', 'c', 'asm', 'a51'], default: 'c51', description: 'Source language.' },
+          file: { type: 'string', default: 'main.c', description: 'Virtual filename for diagnostics.' },
+          preset: { type: 'string', default: '', description: 'Optional preset to load before running.' },
+          maxCycles: { type: 'integer', default: 50000, min: 1, max: 5000000, description: 'Maximum machine cycles.' },
+          maxSteps: { type: 'integer', default: 50000, min: 1, max: 5000000, description: 'Maximum instructions.' },
+          stopOnHaltLoop: { type: 'boolean', default: true, description: 'Stop immediately at SJMP $.' },
+        },
+        required: ['source'],
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const sim = getSim()
+        try {
+          if (args.preset && String(args.preset).trim()) {
+            sim.loadPreset(String(args.preset).trim())
+          }
+          const loaded = sim.loadSource({
+            source: String(args.source ?? ''),
+            language: args.language || 'c51',
+            file: args.file || 'main.c',
+          })
+          if (!loaded.ok) {
+            return { ok: false, phase: 'compile', diagnostics: loaded.diagnostics ?? [], snapshot: loaded.snapshot }
+          }
+          const run = sim.run({
+            maxCycles: args.maxCycles ?? 50000,
+            maxSteps: args.maxSteps ?? 50000,
+            stopOnHaltLoop: args.stopOnHaltLoop !== false,
+          })
+          return {
+            ok: true,
+            phase: 'run',
+            diagnostics: loaded.diagnostics ?? [],
+            run: { reason: run.reason, steps: run.steps, cycles: run.cycles, pc: run.pc },
+            snapshot: run.snapshot,
+          }
+        } catch (error) {
+          return { ok: false, error: error?.message || String(error) }
+        }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'schematic_interact',
+      description: 'Press/release a BUTTON or toggle a SWITCH in the active schematic simulation.',
+      parameters: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: 'Component id (e.g. K0 or SW1).' },
+          active: { type: 'boolean', description: 'true = closed/pressed, false = open/released.' },
+        },
+        required: ['id', 'active'],
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        try {
+          return { ok: true, snapshot: getSim().interact(String(args.id), Boolean(args.active)) }
+        } catch (error) {
+          return { ok: false, error: error?.message || String(error) }
+        }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'schematic_erc',
+      description: 'Run electrical rules check (ERC) on the active schematic and return all errors and warnings.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      execute: async () => {
+        const snap = getSim().getSnapshot()
+        const erc = Array.isArray(snap.erc) ? snap.erc : []
+        return { ok: true, count: erc.length, erc }
+      },
+    })
+  },
+}
+
 export const BUILTIN_PLUGINS = [
   buildPlugin,
   lintPlugin,
@@ -1325,6 +1489,7 @@ export const BUILTIN_PLUGINS = [
   serialPlugin,
   proteusPlugin,
   vboardPlugin,
+  schematicPlugin,
 ]
 
 export default BUILTIN_PLUGINS
