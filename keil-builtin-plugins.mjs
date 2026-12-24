@@ -1324,7 +1324,7 @@ const schematicPlugin = {
 
     ctx.tools.register({
       name: 'schematic_get',
-      description: 'Get the current schematic circuit snapshot, available parts (12), and built-in presets (3).',
+      description: 'Get the current schematic circuit snapshot, available parts (13), and built-in presets (3).',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       execute: async () => ({
         ok: true,

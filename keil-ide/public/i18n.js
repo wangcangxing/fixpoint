@@ -1066,6 +1066,7 @@
     '打开': 'Open',
     '保存': 'Save',
     '点击元件放置，点击引脚连线，滚轮缩放，中键/空格拖动画布': 'Click part to place, click pins to wire, wheel to zoom, middle/Space-drag to pan',
+    '点击元件放置，引脚/导线连线，空白处加折点，Backspace退点，右键/Esc取消': 'Click part to place, pin/wire to wire, empty canvas to bend, Backspace pops, right-click/Esc cancels',
     '输入发送到 RX 的文本…': 'Enter text to send to RX…',
     '未检测到 /api/schematic 后端接口': 'Schematic API (/api/schematic) unavailable',
     '已保存原理图: {path}': 'Saved schematic: {path}',

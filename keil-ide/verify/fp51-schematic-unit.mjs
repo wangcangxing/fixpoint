@@ -21,13 +21,14 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEMO_MAIN_C = join(HERE, '..', '..', 'demo', 'main.c')
 
-test('SCHEMATIC_PARTS (12 parts, 20px grid, authentic DIP-40 pins), presets (zero ERC & overlap), and singleton', () => {
+test('SCHEMATIC_PARTS (13 parts, 20px grid, authentic DIP-40 pins), presets (zero ERC & overlap), and singleton', () => {
   const partNames = Object.keys(SCHEMATIC_PARTS)
   assert.deepEqual(partNames.sort(), [
     'AT89C51',
     'BUTTON',
     'BUZZER',
     'GND',
+    'JUNCTION',
     'LCD1602',
     'LED',
     'PROBE',
@@ -339,4 +340,109 @@ test('UART send/clear, step, breakpoints, and error handling preserve loaded ROM
   assert.equal(sch.loadSource({ source: 'bad', language: 'python' }).ok, false)
   assert.equal(sch.loadHex('INVALID').ok, false)
   assert.equal(sch.getSnapshot().meta.file, 'bp.asm')
+})
+
+test('JUNCTION T-junction propagates H/L/WH/X, tracks degree, omits FLOATING_P0_OUTPUT alone, and preserves wire.manual', () => {
+  const circuit = {
+    version: 1,
+    name: 'junction_test',
+    components: [
+      { id: 'U1', type: 'AT89C51', x: 240, y: 80, rotation: 0, props: {} },
+      { id: 'V1', type: 'VCC', x: 40, y: 20, rotation: 0, props: {} },
+      { id: 'G1', type: 'GND', x: 160, y: 540, rotation: 0, props: {} },
+      { id: 'J_LED', type: 'JUNCTION', x: 200, y: 120, rotation: 0, props: {} },
+      { id: 'J_VCC', type: 'JUNCTION', x: 60, y: 80, rotation: 0, props: {} },
+      { id: 'J_P0', type: 'JUNCTION', x: 520, y: 160, rotation: 0, props: {} },
+      { id: 'D1', type: 'LED', x: 120, y: 100, rotation: 0, props: { color: 'red' } },
+      { id: 'D2', type: 'LED', x: 120, y: 160, rotation: 0, props: { color: 'green' } },
+      { id: 'R1', type: 'RESISTOR', x: 20, y: 100, rotation: 0, props: { ohms: 330 } },
+      { id: 'R2', type: 'RESISTOR', x: 20, y: 160, rotation: 0, props: { ohms: 330 } },
+    ],
+    wires: [
+      { id: 'w_p1', from: { comp: 'U1', pin: 'P1.0' }, to: { comp: 'J_LED', pin: 'J' }, points: [], manual: true },
+      { id: 'w_d1', from: { comp: 'J_LED', pin: 'J' }, to: { comp: 'D1', pin: 'K' }, points: [] },
+      { id: 'w_d2', from: { comp: 'J_LED', pin: 'J' }, to: { comp: 'D2', pin: 'K' }, points: [{ x: 200, y: 120 }, { x: 200, y: 180 }], manual: true },
+      { id: 'w_v', from: { comp: 'V1', pin: 'OUT' }, to: { comp: 'J_VCC', pin: 'J' }, points: [] },
+      { id: 'w_r1', from: { comp: 'J_VCC', pin: 'J' }, to: { comp: 'R1', pin: '1' }, points: [] },
+      { id: 'w_r2', from: { comp: 'J_VCC', pin: 'J' }, to: { comp: 'R2', pin: '1' }, points: [] },
+      { id: 'w_a1', from: { comp: 'R1', pin: '2' }, to: { comp: 'D1', pin: 'A' }, points: [] },
+      { id: 'w_a2', from: { comp: 'R2', pin: '2' }, to: { comp: 'D2', pin: 'A' }, points: [] },
+      { id: 'w_gnd', from: { comp: 'U1', pin: 'GND' }, to: { comp: 'G1', pin: 'OUT' }, points: [] },
+      // P0.0 connected ONLY to a JUNCTION must NOT emit FLOATING_P0_OUTPUT
+      { id: 'w_p0j', from: { comp: 'U1', pin: 'P0.0' }, to: { comp: 'J_P0', pin: 'J' }, points: [] },
+    ],
+  }
+
+  const sch = new SchematicSimulator({ circuit })
+  let snap = sch.getSnapshot()
+  assert.deepEqual(snap.erc, [])
+  assert.equal(snap.compStates.J_LED.state, 'WH')
+  assert.equal(snap.compStates.J_LED.degree, 3)
+  assert.equal(snap.compStates.J_VCC.state, 'H')
+  assert.equal(snap.compStates.J_VCC.degree, 3)
+  assert.equal(snap.compStates.J_P0.state, 'Z')
+  assert.equal(snap.compStates.J_P0.degree, 1)
+  assert.equal(snap.compStates.D1.on, false)
+  assert.equal(snap.compStates.D2.on, false)
+
+  // Verify wire.manual preservation (omitted when false/unset)
+  const wP1 = snap.circuit.wires.find((w) => w.id === 'w_p1')
+  const wD1 = snap.circuit.wires.find((w) => w.id === 'w_d1')
+  assert.equal(wP1.manual, true)
+  assert.equal('manual' in wD1, false)
+
+  // Driving P1.0 low pulls J_LED to L and lights both D1 and D2
+  sch.loadSource({ language: 'asm', file: 'both.asm', source: 'MOV P1, #0xFE\nSJMP $' })
+  snap = sch.run().snapshot
+  assert.equal(snap.compStates.J_LED.state, 'L')
+  assert.equal(snap.compStates.D1.on, true)
+  assert.equal(snap.compStates.D2.on, true)
+
+  // Shorting J_LED to J_VCC propagates X conflict across the junctions
+  snap = sch.addWire({ comp: 'J_LED', pin: 'J' }, { comp: 'J_VCC', pin: 'J' }, [], { manual: true })
+  assert.equal(snap.compStates.J_LED.state, 'X')
+  assert.equal(snap.compStates.J_VCC.state, 'X')
+  assert.equal(snap.circuit.wires[snap.circuit.wires.length - 1].manual, true)
+  assert.ok(snap.erc.some((e) => e.code === 'SHORT_CIRCUIT'))
+})
+
+test('splitWireWithJunction splits a wire cleanly into 2 wires + JUNCTION and preserves electrical behavior', () => {
+  const sch = new SchematicSimulator({ preset: 'blink' })
+  // Attach manual polyline to w1 (U1.P1.0 (240,120) -> D1.K (200,120))
+  const c = sch.getSnapshot().circuit
+  const w1 = c.wires.find((w) => w.id === 'w1')
+  w1.points = [{ x: 240, y: 120 }, { x: 220, y: 120 }, { x: 200, y: 120 }]
+  w1.manual = true
+  sch.setCircuit(c)
+
+  const split = sch.splitWireWithJunction('w1', 219, 121)
+  assert.equal(split.junctionId, 'J1')
+  assert.equal(split.wireIds.length, 2)
+  assert.equal(split.snapshot.circuit.wires.some((w) => w.id === 'w1'), false)
+
+  const j = split.snapshot.circuit.components.find((comp) => comp.id === 'J1')
+  assert.ok(j)
+  assert.equal(j.type, 'JUNCTION')
+  assert.equal(j.x, 220)
+  assert.equal(j.y, 120)
+
+  const sW1 = split.snapshot.circuit.wires.find((w) => w.id === split.wireIds[0])
+  const sW2 = split.snapshot.circuit.wires.find((w) => w.id === split.wireIds[1])
+  assert.deepEqual(sW1.from, { comp: 'U1', pin: 'P1.0' })
+  assert.deepEqual(sW1.to, { comp: 'J1', pin: 'J' })
+  assert.deepEqual(sW1.points, [{ x: 240, y: 120 }, { x: 220, y: 120 }])
+  assert.equal(sW1.manual, true)
+  assert.deepEqual(sW2.from, { comp: 'J1', pin: 'J' })
+  assert.deepEqual(sW2.to, { comp: 'D1', pin: 'K' })
+  assert.deepEqual(sW2.points, [{ x: 220, y: 120 }, { x: 200, y: 120 }])
+  assert.equal(sW2.manual, true)
+  assert.equal(split.snapshot.compStates.J1.degree, 2)
+  assert.deepEqual(split.snapshot.erc, [])
+
+  // Electrical behavior identical: P1.0=0 still turns D1 on through J1
+  sch.loadSource({ language: 'asm', file: 'j_blink.asm', source: 'MOV P1, #0xFE\nSJMP $' })
+  const runSnap = sch.run().snapshot
+  assert.equal(runSnap.compStates.J1.state, 'L')
+  assert.equal(runSnap.compStates.D1.on, true)
+  assert.throws(() => sch.splitWireWithJunction('no_such_wire', 0, 0), /Wire not found/)
 })

@@ -927,7 +927,7 @@ test('keil-schematic plugin exposes 6 tools backed by shared/injected SchematicS
   try {
     const got = await host.callTool('schematic_get', {})
     assert.equal(got.ok, true)
-    assert.equal(Object.keys(got.parts).length, 12)
+    assert.equal(Object.keys(got.parts).length, 13)
     assert.equal(Object.keys(got.presets).length, 3)
     const setRes = await host.callTool('schematic_set', { preset: 'button_led' })
     assert.equal(setRes.ok, true)

@@ -233,6 +233,15 @@ export const SCHEMATIC_PARTS = Object.freeze({
       { name: 'TXD', number: 2, x: 0, y: 60, side: 'left', dir: 'output' },
     ],
   },
+  JUNCTION: {
+    type: 'JUNCTION',
+    label: 'J',
+    category: 'wiring',
+    width: 20,
+    height: 20,
+    defaultProps: {},
+    pins: [{ name: 'J', number: 1, x: 0, y: 0, side: 'center', dir: 'passive' }],
+  },
 })
 
 const PART_PIN_SETS = Object.fromEntries(
@@ -360,14 +369,18 @@ function cloneCircuit(circuit) {
     })
     : []
   const wires = Array.isArray(src.wires)
-    ? src.wires.map((w) => ({
-      id: String(w.id),
-      from: { comp: String(w.from?.comp ?? ''), pin: String(w.from?.pin ?? '') },
-      to: { comp: String(w.to?.comp ?? ''), pin: String(w.to?.pin ?? '') },
-      points: Array.isArray(w.points)
-        ? w.points.map((p) => ({ x: Number(p.x) || 0, y: Number(p.y) || 0 }))
-        : [],
-    }))
+    ? src.wires.map((w) => {
+      const out = {
+        id: String(w.id),
+        from: { comp: String(w.from?.comp ?? ''), pin: String(w.from?.pin ?? '') },
+        to: { comp: String(w.to?.comp ?? ''), pin: String(w.to?.pin ?? '') },
+        points: Array.isArray(w.points)
+          ? w.points.map((p) => ({ x: Number(p.x) || 0, y: Number(p.y) || 0 }))
+          : [],
+      }
+      if (w.manual) out.manual = true
+      return out
+    })
     : []
   return {
     version: 1,
@@ -767,14 +780,22 @@ export class SchematicSimulator {
             if (isLow(st)) this.sim.setPin(port, bit, 0)
             else this.sim.setPin(port, bit, 1)
 
-            if (port === 0 && st === 'Z' && (netMembers.get(root)?.length ?? 0) > 1) {
-              erc.push({
-                code: 'FLOATING_P0_OUTPUT',
-                severity: 'warning',
-                message: `${mcu.id}.P0.${bit} is open-drain floating (Z) without a pull-up resistor`,
-                net: root,
-                comp: mcu.id,
+            if (port === 0 && st === 'Z') {
+              const hasNonJunctionPeer = (netMembers.get(root) ?? []).some((member) => {
+                if (member === pk) return false
+                const dot = member.lastIndexOf('.')
+                const peerComp = dot > 0 ? compsById.get(member.slice(0, dot)) : null
+                return Boolean(peerComp && peerComp.type !== 'JUNCTION')
               })
+              if (hasNonJunctionPeer) {
+                erc.push({
+                  code: 'FLOATING_P0_OUTPUT',
+                  severity: 'warning',
+                  message: `${mcu.id}.P0.${bit} is open-drain floating (Z) without a pull-up resistor`,
+                  net: root,
+                  comp: mcu.id,
+                })
+              }
             }
           }
         }
@@ -901,6 +922,18 @@ export class SchematicSimulator {
             }
             break
           }
+          case 'JUNCTION': {
+            let degree = 0
+            for (const wire of validWires) {
+              if (wire.from.comp === comp.id && wire.from.pin === 'J') degree += 1
+              if (wire.to.comp === comp.id && wire.to.pin === 'J') degree += 1
+            }
+            compStates[comp.id] = {
+              state: pinStates[pinKey(comp.id, 'J')] ?? 'Z',
+              degree,
+            }
+            break
+          }
           default:
             compStates[comp.id] = {}
             break
@@ -937,16 +970,127 @@ export class SchematicSimulator {
   }
 
   /** Add a wire between two `{ comp, pin }` endpoints and re-solve. */
-  addWire(from, to, points = []) {
-    const id = `w_auto_${this._wireSeq++}`
-    this.circuit.wires.push({
+  addWire(from, to, points = [], options = {}) {
+    const used = new Set(this.circuit.wires.map((w) => w.id))
+    let id = options?.id ? String(options.id) : `w_auto_${this._wireSeq++}`
+    while (used.has(id)) id = `w_auto_${this._wireSeq++}`
+    const wire = {
       id,
       from: { comp: String(from?.comp ?? ''), pin: String(from?.pin ?? '') },
       to: { comp: String(to?.comp ?? ''), pin: String(to?.pin ?? '') },
       points: Array.isArray(points) ? points.map((p) => ({ x: Number(p.x) || 0, y: Number(p.y) || 0 })) : [],
-    })
+    }
+    if (options?.manual) wire.manual = true
+    this.circuit.wires.push(wire)
     this._solveAndUpdate(false)
     return this.getSnapshot()
+  }
+
+  /**
+   * Split an existing wire at snapped `(x, y)` by inserting a `JUNCTION` tie node
+   * and replacing the wire with `[from -> Jk.J, Jk.J -> to]`.
+   * @param {string} wireId
+   * @param {number} x
+   * @param {number} y
+   * @param {{ junctionId?: string, wireIds?: [string, string], leftPoints?: Array<{x:number,y:number}>, rightPoints?: Array<{x:number,y:number}>, manual?: boolean, props?: object }} [options]
+   */
+  splitWireWithJunction(wireId, x, y, options = {}) {
+    const wireIdx = this.circuit.wires.findIndex((w) => w.id === wireId)
+    if (wireIdx === -1) throw new Error(`Wire not found: ${wireId}`)
+    const wire = this.circuit.wires[wireIdx]
+
+    const snap20 = (v) => Math.round((Number(v) || 0) / 20) * 20
+    const jx = snap20(x)
+    const jy = snap20(y)
+
+    const usedComps = new Set(this.circuit.components.map((c) => c.id))
+    let junctionId = options?.junctionId ? String(options.junctionId) : ''
+    if (!junctionId || usedComps.has(junctionId)) {
+      let n = 1
+      while (usedComps.has(`J${n}`)) n += 1
+      junctionId = `J${n}`
+    }
+
+    const usedWires = new Set(this.circuit.wires.map((w) => w.id))
+    const nextWireId = (preferred) => {
+      let id = preferred ? String(preferred) : `w_auto_${this._wireSeq++}`
+      while (usedWires.has(id)) id = `w_auto_${this._wireSeq++}`
+      usedWires.add(id)
+      return id
+    }
+    const w1Id = nextWireId(options?.wireIds?.[0])
+    const w2Id = nextWireId(options?.wireIds?.[1])
+
+    const splitPolyline = (pts) => {
+      if (!Array.isArray(pts) || pts.length < 2) return [[], []]
+      let bestIdx = 0
+      let bestDist = Infinity
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const a = pts[i]
+        const b = pts[i + 1]
+        const dx = b.x - a.x
+        const dy = b.y - a.y
+        const lenSq = dx * dx + dy * dy
+        const t = lenSq === 0 ? 0 : Math.max(0, Math.min(1, ((jx - a.x) * dx + (jy - a.y) * dy) / lenSq))
+        const px = a.x + t * dx
+        const py = a.y + t * dy
+        const d = (jx - px) ** 2 + (jy - py) ** 2
+        if (d < bestDist) {
+          bestDist = d
+          bestIdx = i
+        }
+      }
+      const left = pts.slice(0, bestIdx + 1).map((p) => ({ x: p.x, y: p.y }))
+      if (left.length === 0 || left[left.length - 1].x !== jx || left[left.length - 1].y !== jy) {
+        left.push({ x: jx, y: jy })
+      }
+      const right = pts.slice(bestIdx + 1).map((p) => ({ x: p.x, y: p.y }))
+      if (right.length === 0 || right[0].x !== jx || right[0].y !== jy) {
+        right.unshift({ x: jx, y: jy })
+      }
+      return [left, right]
+    }
+
+    const [autoLeft, autoRight] = splitPolyline(wire.points)
+    const leftPoints = Array.isArray(options?.leftPoints)
+      ? options.leftPoints.map((p) => ({ x: Number(p.x) || 0, y: Number(p.y) || 0 }))
+      : autoLeft
+    const rightPoints = Array.isArray(options?.rightPoints)
+      ? options.rightPoints.map((p) => ({ x: Number(p.x) || 0, y: Number(p.y) || 0 }))
+      : autoRight
+    const isManual = options?.manual !== undefined ? Boolean(options.manual) : Boolean(wire.manual)
+
+    const junction = {
+      id: junctionId,
+      type: 'JUNCTION',
+      x: jx,
+      y: jy,
+      rotation: 0,
+      props: { ...(options?.props ?? {}) },
+    }
+    const w1 = {
+      id: w1Id,
+      from: { comp: wire.from.comp, pin: wire.from.pin },
+      to: { comp: junctionId, pin: 'J' },
+      points: leftPoints,
+      ...(isManual ? { manual: true } : {}),
+    }
+    const w2 = {
+      id: w2Id,
+      from: { comp: junctionId, pin: 'J' },
+      to: { comp: wire.to.comp, pin: wire.to.pin },
+      points: rightPoints,
+      ...(isManual ? { manual: true } : {}),
+    }
+
+    this.circuit.components.push(junction)
+    this.circuit.wires.splice(wireIdx, 1, w1, w2)
+    this._solveAndUpdate(false)
+    return {
+      junctionId,
+      wireIds: [w1Id, w2Id],
+      snapshot: this.getSnapshot(),
+    }
   }
 
   /** Compile C51 or MCS-51 assembly source and load HEX onto the schematic MCU. */

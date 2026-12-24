@@ -18,8 +18,9 @@
   // Minimal fallback part metadata used only before /api/schematic/state responds
   const FALLBACK_PART_ORDER = [
     'AT89C51', 'VCC', 'GND', 'LED', 'RESISTOR', 'BUTTON',
-    'SWITCH', 'SEG7', 'LCD1602', 'BUZZER', 'PROBE', 'UART_TERM',
+    'SWITCH', 'SEG7', 'LCD1602', 'BUZZER', 'PROBE', 'UART_TERM', 'JUNCTION',
   ]
+  const EDIT_HINT_KEY = '点击元件放置，引脚/导线连线，空白处加折点，Backspace退点，右键/Esc取消'
 
   const SEG_LAYOUT = {
     a: [0.22, 0.14, 0.78, 0.14],
@@ -48,7 +49,8 @@
     circuit: null,
     mode: 'edit', // 'edit' | 'interact'
     placeType: null,
-    wireFrom: null, // { comp, pin }
+    wireFrom: null, // { kind: 'pin', comp, pin } | { kind: 'wire', wireId, x, y }
+    wireWaypoints: [], // snapped user-clicked bend points while wiring
     selected: null, // { kind: 'comp' | 'wire', id }
     hoverWorld: { x: 0, y: 0 },
     hoverPin: null, // { comp, pin, x, y }
@@ -122,6 +124,120 @@
     if (a.x === b.x || a.y === b.y) return [a, b]
     const midX = snap((a.x + b.x) / 2)
     return [a, { x: midX, y: a.y }, { x: midX, y: b.y }, b]
+  }
+
+  function simplifyPolyline(pts) {
+    if (!Array.isArray(pts) || pts.length <= 2) return pts ? pts.map((p) => ({ x: p.x, y: p.y })) : []
+    const dedup = []
+    for (const p of pts) {
+      const prev = dedup[dedup.length - 1]
+      if (!prev || prev.x !== p.x || prev.y !== p.y) dedup.push({ x: p.x, y: p.y })
+    }
+    const out = []
+    for (const p of dedup) {
+      while (out.length >= 2) {
+        const a = out[out.length - 2]
+        const b = out[out.length - 1]
+        if ((a.x === b.x && b.x === p.x) || (a.y === b.y && b.y === p.y)) out.pop()
+        else break
+      }
+      out.push(p)
+    }
+    return out
+  }
+
+  function appendOrthogonalLeg(out, target) {
+    const t = { x: snap(target.x), y: snap(target.y) }
+    if (out.length === 0) {
+      out.push(t)
+      return
+    }
+    const prev = out[out.length - 1]
+    if (prev.x === t.x && prev.y === t.y) return
+    if (prev.x !== t.x && prev.y !== t.y) {
+      out.push({ x: t.x, y: prev.y })
+    }
+    out.push(t)
+  }
+
+  function buildWirePoints(startPt, waypoints, endPt) {
+    const out = []
+    appendOrthogonalLeg(out, startPt)
+    for (const wp of waypoints || []) appendOrthogonalLeg(out, wp)
+    appendOrthogonalLeg(out, endPt)
+    return simplifyPolyline(out)
+  }
+
+  function updateManualWireEnd(wire, side, newPt) {
+    const pts = Array.isArray(wire.points) ? wire.points.map((p) => ({ x: p.x, y: p.y })) : []
+    const np = { x: snap(newPt.x), y: snap(newPt.y) }
+    if (pts.length < 2) return routeManhattan(np, np)
+    const seq = side === 'to' ? [...pts].reverse() : pts
+    if (seq.length === 2) {
+      const next = routeManhattan(np, seq[1])
+      return side === 'to' ? next.reverse() : next
+    }
+    const oldStart = seq[0]
+    const anchor = seq[1]
+    const rest = seq.slice(2)
+    let updated
+    if (oldStart.y === anchor.y) {
+      updated = simplifyPolyline([np, { x: anchor.x, y: np.y }, ...rest])
+    } else if (oldStart.x === anchor.x) {
+      updated = simplifyPolyline([np, { x: np.x, y: anchor.y }, ...rest])
+    } else {
+      updated = simplifyPolyline([...routeManhattan(np, anchor), ...rest])
+    }
+    return side === 'to' ? updated.reverse() : updated
+  }
+
+  function rerouteConnectedWires(compId) {
+    for (const wire of state.circuit?.wires || []) {
+      const movedFrom = wire.from?.comp === compId
+      const movedTo = wire.to?.comp === compId
+      if (!movedFrom && !movedTo) continue
+      const a = resolveCompPin(wire.from.comp, wire.from.pin)
+      const b = resolveCompPin(wire.to.comp, wire.to.pin)
+      if (!a || !b) continue
+      if (wire.manual && Array.isArray(wire.points) && wire.points.length >= 2) {
+        if (movedFrom) wire.points = updateManualWireEnd(wire, 'from', a)
+        if (movedTo) wire.points = updateManualWireEnd(wire, 'to', b)
+      } else {
+        wire.points = routeManhattan(a, b)
+      }
+    }
+  }
+
+  function splitPolylineAtPoint(pts, jx, jy) {
+    const jPt = { x: snap(jx), y: snap(jy) }
+    let splitIdx = 0
+    let bestDist = Infinity
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      const d = pointToSegDist(jPt.x, jPt.y, pts[i], pts[i + 1])
+      if (d < bestDist) {
+        bestDist = d
+        splitIdx = i
+      }
+    }
+    let left = simplifyPolyline([...pts.slice(0, splitIdx + 1), jPt])
+    let right = simplifyPolyline([jPt, ...pts.slice(splitIdx + 1)])
+    if (left.length < 2) left = [pts[0], jPt]
+    if (right.length < 2) right = [jPt, pts[pts.length - 1]]
+    return { leftPoints: left, rightPoints: right }
+  }
+
+  function wireStartPoint() {
+    if (!state.wireFrom) return null
+    if (state.wireFrom.kind === 'wire') return { x: state.wireFrom.x, y: state.wireFrom.y }
+    return resolveCompPin(state.wireFrom.comp, state.wireFrom.pin)
+  }
+
+  function cancelWiring() {
+    if (!state.wireFrom) return false
+    state.wireFrom = null
+    state.wireWaypoints = []
+    setHint(tr(EDIT_HINT_KEY))
+    return true
   }
 
   function getPinWorldPos(comp, partDef, pinDef) {
@@ -208,7 +324,7 @@
     const prefixMap = {
       AT89C51: 'U', VCC: 'VCC', GND: 'GND', LED: 'D', RESISTOR: 'R',
       BUTTON: 'K', SWITCH: 'SW', SEG7: 'DS', LCD1602: 'LCD', BUZZER: 'BZ',
-      PROBE: 'PR', UART_TERM: 'TERM',
+      PROBE: 'PR', UART_TERM: 'TERM', JUNCTION: 'J',
     }
     const prefix = prefixMap[type] || 'C'
     const existing = new Set((state.circuit?.components || []).map((c) => c.id))
@@ -536,6 +652,27 @@
     const compState = state.snapshot?.compStates?.[comp.id]
     const pinStates = state.snapshot?.pinStates || {}
 
+    if (comp.type === 'JUNCTION') {
+      const wp = getPinWorldPos(comp, partDef, partDef.pins[0])
+      const st = compState?.state || pinStates[`${comp.id}.J`] || 'Z'
+      const dotColor = colors.wire[st] || colors.pin
+      const isHovered = state.hoverPin?.comp === comp.id
+      const isSel = state.selected?.kind === 'comp' && state.selected.id === comp.id
+      const isWireOrigin = state.wireFrom?.kind === 'pin' && state.wireFrom.comp === comp.id
+      ctx.beginPath()
+      ctx.arc(wp.x, wp.y, isHovered || isWireOrigin ? 5.6 : 4.5, 0, Math.PI * 2)
+      ctx.fillStyle = isWireOrigin ? colors.warn : dotColor
+      ctx.fill()
+      if (isHovered || isSel || isWireOrigin) {
+        ctx.strokeStyle = isSel ? colors.compSel : colors.text
+        ctx.lineWidth = 1.6
+        ctx.beginPath()
+        ctx.arc(wp.x, wp.y, 7.2, 0, Math.PI * 2)
+        ctx.stroke()
+      }
+      return
+    }
+
     ctx.save()
     const cx = partDef.width / 2
     const cy = partDef.height / 2
@@ -551,7 +688,7 @@
       const st = pinStates[`${comp.id}.${pin.name}`] || 'Z'
       const dotColor = colors.wire[st] || colors.pin
       const isHovered = state.hoverPin?.comp === comp.id && state.hoverPin?.pin === pin.name
-      const isWireOrigin = state.wireFrom?.comp === comp.id && state.wireFrom?.pin === pin.name
+      const isWireOrigin = state.wireFrom?.kind === 'pin' && state.wireFrom.comp === comp.id && state.wireFrom.pin === pin.name
 
       // Small pin stub toward body on wide parts
       if (comp.type === 'AT89C51' || comp.type === 'LCD1602' || comp.type === 'SEG7' || comp.type === 'UART_TERM') {
@@ -624,16 +761,30 @@
       drawPolyline(ctx, pts)
     }
 
-    // Active rubber-band wire preview
+    // Active rubber-band wire preview (start -> manual waypoints -> hover target)
     if (state.wireFrom) {
-      const start = resolveCompPin(state.wireFrom.comp, state.wireFrom.pin)
+      const start = wireStartPoint()
       if (start) {
         const end = state.hoverPin ? { x: state.hoverPin.x, y: state.hoverPin.y } : state.hoverWorld
+        const previewPts = buildWirePoints(start, state.wireWaypoints, end)
         ctx.save()
         ctx.setLineDash?.([5, 4])
         ctx.strokeStyle = colors.warn
         ctx.lineWidth = 1.8
-        drawPolyline(ctx, routeManhattan(start, end))
+        drawPolyline(ctx, previewPts)
+        // Draw small markers on committed manual bend waypoints
+        ctx.setLineDash?.([])
+        ctx.fillStyle = colors.warn
+        for (const wp of state.wireWaypoints) {
+          ctx.beginPath()
+          ctx.arc(wp.x, wp.y, 2.8, 0, Math.PI * 2)
+          ctx.fill()
+        }
+        if (state.wireFrom.kind === 'wire') {
+          ctx.beginPath()
+          ctx.arc(start.x, start.y, 4.5, 0, Math.PI * 2)
+          ctx.fill()
+        }
         ctx.restore()
       }
     }
@@ -834,6 +985,10 @@
     for (const comp of [...(state.circuit?.components || [])].reverse()) {
       const partDef = state.parts[comp.type]
       if (!partDef) continue
+      if (comp.type === 'JUNCTION') {
+        if (Math.hypot(wx - comp.x, wy - comp.y) <= 10) return comp
+        continue
+      }
       const rot = ((Number(comp.rotation || 0) % 360) + 360) % 360
       const w = partDef.width
       const h = partDef.height
@@ -857,15 +1012,142 @@
     return Math.hypot(px - (a.x + t * dx), py - (a.y + t * dy))
   }
 
-  function hitTestWire(wx, wy) {
-    const tol = Math.max(5, 7 / state.zoom)
-    for (const wire of [...(state.circuit?.wires || [])].reverse()) {
-      const pts = wirePolyline(wire)
-      for (let i = 0; i < pts.length - 1; i += 1) {
-        if (pointToSegDist(wx, wy, pts[i], pts[i + 1]) <= tol) return wire
+  function snapPointOnWire(wire, wx, wy) {
+    const pts = wirePolyline(wire)
+    let best = null
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      const a = pts[i]
+      const b = pts[i + 1]
+      const dx = b.x - a.x
+      const dy = b.y - a.y
+      const lenSq = dx * dx + dy * dy
+      const t = lenSq === 0 ? 0 : Math.max(0, Math.min(1, ((wx - a.x) * dx + (wy - a.y) * dy) / lenSq))
+      const projX = a.x + t * dx
+      const projY = a.y + t * dy
+      const dist = Math.hypot(wx - projX, wy - projY)
+      if (!best || dist < best.dist) {
+        let sx = snap(projX)
+        let sy = snap(projY)
+        if (a.y === b.y) {
+          sy = a.y
+          sx = Math.max(Math.min(a.x, b.x), Math.min(Math.max(a.x, b.x), sx))
+        } else if (a.x === b.x) {
+          sx = a.x
+          sy = Math.max(Math.min(a.y, b.y), Math.min(Math.max(a.y, b.y), sy))
+        }
+        best = { wire, x: sx, y: sy, dist }
       }
     }
-    return null
+    return best
+  }
+
+  function hitTestWireWithPoint(wx, wy) {
+    const tol = Math.max(6, 8 / state.zoom)
+    let best = null
+    for (const wire of [...(state.circuit?.wires || [])].reverse()) {
+      const cand = snapPointOnWire(wire, wx, wy)
+      if (cand && cand.dist <= tol && (!best || cand.dist < best.dist)) {
+        best = cand
+      }
+    }
+    return best
+  }
+
+  function hitTestWire(wx, wy) {
+    return hitTestWireWithPoint(wx, wy)?.wire ?? null
+  }
+
+  /**
+   * Split `wireId` in-place on `state.circuit` at snapped `(jx, jy)` by inserting a `JUNCTION`.
+   * Caller must invoke `pushHistory()` beforehand so split + branch share one undo entry.
+   */
+  function applyWireSplit(wireId, jx, jy) {
+    const idx = state.circuit.wires.findIndex((w) => w.id === wireId)
+    if (idx === -1) return null
+    const wire = state.circuit.wires[idx]
+    const pts = wirePolyline(wire)
+    const sx = snap(jx)
+    const sy = snap(jy)
+    const { leftPoints, rightPoints } = splitPolylineAtPoint(pts, sx, sy)
+    const jId = makeCompId('JUNCTION')
+    state.circuit.components.push({
+      id: jId,
+      type: 'JUNCTION',
+      x: sx,
+      y: sy,
+      rotation: 0,
+      props: { label: jId },
+    })
+    const w1Id = makeWireId()
+    const w1 = {
+      id: w1Id,
+      from: cloneJson(wire.from),
+      to: { comp: jId, pin: 'J' },
+      points: leftPoints,
+      ...(wire.manual ? { manual: true } : {}),
+    }
+    state.circuit.wires.splice(idx, 1, w1)
+    const w2Id = makeWireId()
+    const w2 = {
+      id: w2Id,
+      from: { comp: jId, pin: 'J' },
+      to: cloneJson(wire.to),
+      points: rightPoints,
+      ...(wire.manual ? { manual: true } : {}),
+    }
+    state.circuit.wires.splice(idx + 1, 0, w2)
+    return jId
+  }
+
+  function commitWireToTarget(target) {
+    const wf = state.wireFrom
+    const startPt = wireStartPoint()
+    if (!wf || !startPt) return false
+
+    pushHistory()
+    let fromRef
+    if (wf.kind === 'wire') {
+      const startJ = applyWireSplit(wf.wireId, wf.x, wf.y)
+      if (!startJ) return false
+      fromRef = { comp: startJ, pin: 'J' }
+    } else {
+      fromRef = { comp: wf.comp, pin: wf.pin }
+    }
+
+    let toRef
+    let endPt
+    if (target.kind === 'wire') {
+      // Re-resolve wire if the start split replaced the same wireId
+      let targetWireId = target.wireId
+      if (!state.circuit.wires.some((w) => w.id === targetWireId)) {
+        targetWireId = hitTestWireWithPoint(target.x, target.y)?.wire?.id
+      }
+      const endJ = targetWireId ? applyWireSplit(targetWireId, target.x, target.y) : null
+      if (!endJ) return false
+      toRef = { comp: endJ, pin: 'J' }
+      endPt = { x: target.x, y: target.y }
+    } else {
+      toRef = { comp: target.comp, pin: target.pin }
+      endPt = { x: target.x, y: target.y }
+    }
+
+    const isManual = state.wireWaypoints.length > 0
+    const id = makeWireId()
+    state.circuit.wires.push({
+      id,
+      from: fromRef,
+      to: toRef,
+      points: buildWirePoints(startPt, state.wireWaypoints, endPt),
+      ...(isManual ? { manual: true } : {}),
+    })
+    state.selected = { kind: 'wire', id }
+    state.wireFrom = null
+    state.wireWaypoints = []
+    setHint(tr(EDIT_HINT_KEY))
+    renderInspector()
+    drawCanvas()
+    syncCircuitToServer()
+    return true
   }
 
   // ------------------------------------------------------------------ Actions / API
@@ -921,7 +1203,7 @@
         return data
       }
       state.selected = null
-      state.wireFrom = null
+      cancelWiring()
       setDiag('')
       renderSnapshot(data.snapshot, { refit: true })
       return data
@@ -1055,7 +1337,7 @@
         return data
       }
       state.selected = null
-      state.wireFrom = null
+      cancelWiring()
       if (data.snapshot) renderSnapshot(data.snapshot, { refit: true })
       setDiag(tr('已打开原理图: {path}', { path: data.path || filePath }), false)
       return data
@@ -1068,21 +1350,21 @@
     state.mode = mode === 'interact' ? 'interact' : 'edit'
     if (state.mode === 'interact') {
       state.placeType = null
-      state.wireFrom = null
+      cancelWiring()
       renderPalette()
     }
     $('btn-schematic-mode-edit')?.classList.toggle('active', state.mode === 'edit')
     $('btn-schematic-mode-interact')?.classList.toggle('active', state.mode === 'interact')
     setHint(state.mode === 'interact'
       ? 'Interact mode: click BUTTON / SWITCH to drive inputs'
-      : tr('点击元件放置，点击引脚连线，滚轮缩放，中键/空格拖动画布'))
+      : tr(EDIT_HINT_KEY))
     drawCanvas()
   }
 
   function setPlaceType(type) {
     state.placeType = type && state.parts[type] ? type : null
     if (state.placeType) {
-      state.wireFrom = null
+      cancelWiring()
       setMode('edit')
       setHint(`Place ${state.placeType} (Esc to cancel)`)
     }
@@ -1096,14 +1378,7 @@
     if (!comp) return false
     pushHistory()
     comp.rotation = ((Number(comp.rotation || 0) + 90) % 360 + 360) % 360
-    // Re-route connected wires orthogonally
-    for (const wire of state.circuit.wires) {
-      if (wire.from?.comp === comp.id || wire.to?.comp === comp.id) {
-        const a = resolveCompPin(wire.from.comp, wire.from.pin)
-        const b = resolveCompPin(wire.to.comp, wire.to.pin)
-        if (a && b) wire.points = routeManhattan(a, b)
-      }
-    }
+    rerouteConnectedWires(comp.id)
     renderInspector()
     drawCanvas()
     syncCircuitToServer()
@@ -1119,6 +1394,7 @@
       state.circuit.wires = state.circuit.wires.filter((w) => w.from?.comp !== id && w.to?.comp !== id)
     } else if (state.selected.kind === 'wire') {
       const id = state.selected.id
+      if (state.wireFrom?.kind === 'wire' && state.wireFrom.wireId === id) cancelWiring()
       state.circuit.wires = state.circuit.wires.filter((w) => w.id !== id)
     }
     state.selected = null
@@ -1133,6 +1409,7 @@
     if (state.circuit) state.redoStack.push(cloneJson(state.circuit))
     state.circuit = state.undoStack.pop()
     state.selected = null
+    cancelWiring()
     updateHistoryButtons()
     renderInspector()
     drawCanvas()
@@ -1145,6 +1422,7 @@
     if (state.circuit) state.undoStack.push(cloneJson(state.circuit))
     state.circuit = state.redoStack.pop()
     state.selected = null
+    cancelWiring()
     updateHistoryButtons()
     renderInspector()
     drawCanvas()
@@ -1158,8 +1436,7 @@
   }
 
   function handleEscape() {
-    if (state.wireFrom) {
-      state.wireFrom = null
+    if (cancelWiring()) {
       drawCanvas()
       return true
     }
@@ -1208,11 +1485,13 @@
         const def = state.parts[state.placeType]
         pushHistory()
         const id = makeCompId(state.placeType)
+        const px = state.placeType === 'JUNCTION' ? snap(w.x) : snap(w.x - def.width / 2)
+        const py = state.placeType === 'JUNCTION' ? snap(w.y) : snap(w.y - def.height / 2)
         state.circuit.components.push({
           id,
           type: state.placeType,
-          x: snap(w.x - def.width / 2),
-          y: snap(w.y - def.height / 2),
+          x: px,
+          y: py,
           rotation: 0,
           props: { ...(def.defaultProps || {}), label: id },
         })
@@ -1226,34 +1505,54 @@
       const pinHit = hitTestPin(w.x, w.y)
       if (pinHit) {
         if (!state.wireFrom) {
-          state.wireFrom = { comp: pinHit.comp, pin: pinHit.pin }
-          setHint(`Wire from ${pinHit.comp}.${pinHit.pin} -> click target pin (Esc cancels)`)
-        } else if (state.wireFrom.comp !== pinHit.comp || state.wireFrom.pin !== pinHit.pin) {
-          const start = resolveCompPin(state.wireFrom.comp, state.wireFrom.pin)
-          if (start) {
-            pushHistory()
-            const id = makeWireId()
-            state.circuit.wires.push({
-              id,
-              from: { comp: state.wireFrom.comp, pin: state.wireFrom.pin },
-              to: { comp: pinHit.comp, pin: pinHit.pin },
-              points: routeManhattan(start, pinHit),
-            })
-            state.selected = { kind: 'wire', id }
-            syncCircuitToServer()
-          }
-          state.wireFrom = null
-          setHint(tr('点击元件放置，点击引脚连线，滚轮缩放，中键/空格拖动画布'))
+          state.wireFrom = { kind: 'pin', comp: pinHit.comp, pin: pinHit.pin }
+          state.wireWaypoints = []
+          setHint(`Wire from ${pinHit.comp}.${pinHit.pin} -> click empty canvas to bend, pin/wire to finish (Backspace/Esc)`)
+        } else if (state.wireFrom.kind === 'pin' && state.wireFrom.comp === pinHit.comp && state.wireFrom.pin === pinHit.pin) {
+          cancelWiring()
         } else {
-          state.wireFrom = null
+          commitWireToTarget({ kind: 'pin', comp: pinHit.comp, pin: pinHit.pin, x: pinHit.x, y: pinHit.y })
+          return
         }
         renderInspector()
         drawCanvas()
         return
       }
 
+      // Wire hit: finish T-junction if already wiring, otherwise start pending T-junction wire
+      const wireHit = hitTestWireWithPoint(w.x, w.y)
+      if (wireHit) {
+        if (state.wireFrom) {
+          if (
+            state.wireFrom.kind === 'wire' &&
+            state.wireFrom.wireId === wireHit.wire.id &&
+            state.wireFrom.x === wireHit.x &&
+            state.wireFrom.y === wireHit.y
+          ) {
+            cancelWiring()
+            drawCanvas()
+            return
+          }
+          commitWireToTarget({ kind: 'wire', wireId: wireHit.wire.id, x: wireHit.x, y: wireHit.y })
+          return
+        }
+        state.selected = { kind: 'wire', id: wireHit.wire.id }
+        state.wireFrom = { kind: 'wire', wireId: wireHit.wire.id, x: wireHit.x, y: wireHit.y }
+        state.wireWaypoints = []
+        setHint(`Branch from ${wireHit.wire.id} (${wireHit.x},${wireHit.y}) -> click pin/wire to finish (Esc cancels)`)
+        renderInspector()
+        drawCanvas()
+        return
+      }
+
+      // Empty canvas click during wiring appends a manual orthogonal bend waypoint
       if (state.wireFrom) {
-        state.wireFrom = null
+        const wp = { x: snap(w.x), y: snap(w.y) }
+        const last = state.wireWaypoints[state.wireWaypoints.length - 1]
+        if (!last || last.x !== wp.x || last.y !== wp.y) {
+          state.wireWaypoints.push(wp)
+        }
+        setHint(`Waypoint #${state.wireWaypoints.length} (${wp.x},${wp.y}) · Backspace undo · Right-click/Esc cancel`)
         drawCanvas()
         return
       }
@@ -1267,10 +1566,21 @@
         return
       }
 
-      const wire = hitTestWire(w.x, w.y)
-      state.selected = wire ? { kind: 'wire', id: wire.id } : null
+      state.selected = null
       renderInspector()
       drawCanvas()
+    })
+
+    canvas.addEventListener('contextmenu', (e) => {
+      if (state.wireFrom || state.placeType) {
+        e.preventDefault?.()
+        cancelWiring()
+        if (state.placeType) {
+          state.placeType = null
+          renderPalette()
+        }
+        drawCanvas()
+      }
     })
 
     canvas.addEventListener('pointermove', (e) => {
@@ -1295,13 +1605,7 @@
             }
             comp.x = nx
             comp.y = ny
-            for (const wire of state.circuit.wires) {
-              if (wire.from?.comp === comp.id || wire.to?.comp === comp.id) {
-                const a = resolveCompPin(wire.from.comp, wire.from.pin)
-                const b = resolveCompPin(wire.to.comp, wire.to.pin)
-                if (a && b) wire.points = routeManhattan(a, b)
-              }
-            }
+            rerouteConnectedWires(comp.id)
             renderInspector()
           }
         }
@@ -1342,13 +1646,18 @@
     canvas.addEventListener('keydown', (e) => {
       if (e.code === 'Space') state.spaceDown = true
       if (e.key === 'r' || e.key === 'R') {
-        if (rotateSelected()) e.preventDefault()
+        if (rotateSelected()) e.preventDefault?.()
+      } else if (e.key === 'Backspace' && state.wireFrom) {
+        e.preventDefault?.()
+        if (state.wireWaypoints.length > 0) state.wireWaypoints.pop()
+        else cancelWiring()
+        drawCanvas()
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (deleteSelected()) e.preventDefault()
+        if (deleteSelected()) e.preventDefault?.()
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
-        if (e.shiftKey ? redo() : undo()) e.preventDefault()
+        if (e.shiftKey ? redo() : undo()) e.preventDefault?.()
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
-        if (redo()) e.preventDefault()
+        if (redo()) e.preventDefault?.()
       }
     })
     canvas.addEventListener('keyup', (e) => {
@@ -1403,6 +1712,7 @@
     if (!state.initialized) {
       state.initialized = true
       bindControls()
+      setHint(tr(EDIT_HINT_KEY))
       renderPalette()
       updateHistoryButtons()
       drawCanvas()

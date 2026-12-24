@@ -250,7 +250,7 @@ test('schematic-ui.js: zero innerHTML, binds onclick on all buttons, renders can
   assert.equal(byId.get('schematic-modal').classList.contains('hidden'), false)
   assert.equal(calls[0].method, 'GET')
   assert.equal(calls[0].url, '/api/schematic/state')
-  assert.equal(byId.get('schematic-palette').children.length, 12)
+  assert.equal(byId.get('schematic-palette').children.length, 13)
   assert.equal(byId.get('btn-schematic-erc').textContent, 'ERC: 1')
   assert.equal(byId.get('schematic-uart-log').textContent, 'OK<x>')
   assert.ok(byId.get('schematic-canvas')._canvasOps.some((op) => op[0] === 'fillText' && op[1] === 'AT89C51'))
@@ -327,4 +327,146 @@ test('schematic-ui.js: all /api/schematic/* actions and compile error diagnostic
   await sch.compileAndRun()
   assert.equal(byId.get('schematic-diagnostics').classList.contains('hidden'), false)
   assert.match(byId.get('schematic-diagnostics').textContent, /bad\.c:2 \[error\] bad syntax/)
+})
+
+test('schematic-ui.js: manual wire bend waypoints, Backspace/right-click/Esc cancel, and drag preservation', async () => {
+  const { sch, byId } = loadSandbox()
+  sch.open()
+  await new Promise((r) => setTimeout(r, 10))
+  const st = sch._getState()
+  const canvas = byId.get('schematic-canvas')
+
+  // Helper converting world coord -> client coord under current pan/zoom
+  const toClient = (wx, wy) => ({
+    button: 0,
+    clientX: st.panX + wx * st.zoom,
+    clientY: st.panY + wy * st.zoom,
+  })
+
+  // Place a fresh Probe far enough to click cleanly
+  const pr = { id: 'PR1', type: 'PROBE', x: 160, y: 20, rotation: 0, props: { label: 'PR1' } }
+  st.circuit.components.push(pr)
+  const startPin = { x: st.circuit.components.find((c) => c.id === 'U1').x, y: st.circuit.components.find((c) => c.id === 'U1').y + 60 } // U1.P1.1
+  const endPin = { x: pr.x, y: pr.y + 20 } // PR1.IN
+
+  // Start on U1.P1.1 -> click empty canvas (wp1) -> Backspace pops -> click empty canvas (wp2) -> finish on PR1.IN
+  canvas.emit('pointerdown', toClient(startPin.x, startPin.y))
+  assert.equal(st.wireFrom?.kind, 'pin')
+  assert.equal(st.wireFrom?.pin, 'P1.1')
+
+  canvas.emit('pointerdown', toClient(40, 20))
+  assert.equal(st.wireWaypoints.length, 1)
+  assert.ok(st.wireFrom, 'wiring must stay active after clicking empty canvas')
+
+  canvas.emit('keydown', { key: 'Backspace' })
+  assert.equal(st.wireWaypoints.length, 0)
+  assert.ok(st.wireFrom, 'Backspace with waypoint pops waypoint without canceling wire')
+
+  canvas.emit('pointerdown', toClient(80, 120))
+  assert.equal(st.wireWaypoints.length, 1)
+  canvas.emit('pointerdown', toClient(endPin.x, endPin.y))
+  assert.equal(st.wireFrom, null)
+
+  const newWire = st.circuit.wires[st.circuit.wires.length - 1]
+  assert.equal(newWire.manual, true)
+  assert.ok(newWire.points.some((p) => p.x === 80 && p.y === 120), `expected waypoint (80,120) in ${JSON.stringify(newWire.points)}`)
+
+  // Drag PR1 down by 20px and verify interior manual bend point (80,120) stays intact
+  const prevLen = newWire.points.length
+  canvas.emit('pointerdown', toClient(pr.x + 20, pr.y + 20))
+  canvas.emit('pointermove', toClient(pr.x + 20, pr.y + 40))
+  canvas.emit('pointerup', {})
+  assert.ok(prevLen >= 3)
+  assert.ok(newWire.points.some((p) => p.x === 80), `expected manual vertical leg x=80 preserved in ${JSON.stringify(newWire.points)}`)
+
+  // Right-click (contextmenu) cancels active wiring cleanly
+  canvas.emit('pointerdown', toClient(startPin.x, startPin.y))
+  canvas.emit('pointerdown', toClient(60, 40))
+  let prevented = false
+  canvas.emit('contextmenu', { preventDefault: () => { prevented = true } })
+  assert.equal(prevented, true)
+  assert.equal(st.wireFrom, null)
+  assert.equal(st.wireWaypoints.length, 0)
+})
+
+test('schematic-ui.js: T-junction split (wire->pin & pin->wire), Esc leaves zero orphan junctions, atomic undo/redo, and dot render', async () => {
+  const { sch, byId } = loadSandbox()
+  sch.open()
+  await new Promise((r) => setTimeout(r, 10))
+  const st = sch._getState()
+  const canvas = byId.get('schematic-canvas')
+
+  const toClient = (wx, wy) => ({
+    button: 0,
+    clientX: st.panX + wx * st.zoom,
+    clientY: st.panY + wy * st.zoom,
+  })
+
+  // w1 connects U1.P1.0 (240,120) -> D1.K (200,120), so midpoint is (220,120)
+  const midPt = { x: 220, y: 120 }
+  const probe = { id: 'PR1', type: 'PROBE', x: 200, y: 260, rotation: 0, props: { label: 'PR1' } }
+  st.circuit.components.push(probe)
+  const probePin = { x: probe.x, y: probe.y + 20 }
+
+  // Starting on a wire then pressing Esc leaves ZERO stray JUNCTION components
+  const compsBefore = st.circuit.components.length
+  const wiresBefore = st.circuit.wires.length
+  canvas.emit('pointerdown', toClient(midPt.x, midPt.y))
+  assert.equal(st.wireFrom?.kind, 'wire')
+  assert.equal(st.circuit.components.length, compsBefore)
+  assert.equal(sch.handleEscape(), true)
+  assert.equal(st.wireFrom, null)
+  assert.equal(st.circuit.components.filter((c) => c.type === 'JUNCTION').length, 0)
+
+  // Case A: start on wire -> finish on pin (1 atomic undo step)
+  canvas.emit('pointerdown', toClient(midPt.x, midPt.y))
+  canvas.emit('pointerdown', toClient(probePin.x, probePin.y))
+  assert.equal(st.circuit.components.length, compsBefore + 1)
+  assert.equal(st.circuit.wires.length, wiresBefore + 2)
+  const j1 = st.circuit.components.find((c) => c.type === 'JUNCTION')
+  assert.ok(j1)
+  assert.equal(j1.x, 220)
+  assert.equal(j1.y, 120)
+
+  // JUNCTION dot renders an arc call on Canvas 2D
+  assert.ok(canvas._canvasOps.some((op) => op[0] === 'arc' && op[3] >= 4.5))
+
+  // Atomic undo restores exact prior counts; redo reapplies split + branch
+  assert.equal(sch.undo(), true)
+  assert.equal(st.circuit.components.length, compsBefore)
+  assert.equal(st.circuit.wires.length, wiresBefore)
+  assert.equal(sch.redo(), true)
+  assert.equal(st.circuit.components.length, compsBefore + 1)
+  assert.equal(st.circuit.wires.length, wiresBefore + 2)
+
+  // Case B: start on pin -> finish on the branch wire (J1.J -> PR1.IN)
+  const probe2 = { id: 'PR2', type: 'PROBE', x: 80, y: 260, rotation: 0, props: { label: 'PR2' } }
+  st.circuit.components.push(probe2)
+  const branch = st.circuit.wires.find((w) => w.from?.comp === 'PR1' || w.to?.comp === 'PR1')
+  assert.ok(branch && branch.points.length >= 2)
+  // Pick midpoint along branch's longest segment (avoids landing right on J1.J pin)
+  let segA = branch.points[0]
+  let segB = branch.points[1]
+  let bestLen = -1
+  for (let i = 0; i < branch.points.length - 1; i += 1) {
+    const a = branch.points[i]
+    const b = branch.points[i + 1]
+    const len = Math.hypot(b.x - a.x, b.y - a.y)
+    if (len > bestLen) {
+      bestLen = len
+      segA = a
+      segB = b
+    }
+  }
+  const p2Mid = {
+    x: Math.round(((segA.x + segB.x) / 2) / 20) * 20,
+    y: Math.round(((segA.y + segB.y) / 2) / 20) * 20,
+  }
+  const c2 = st.circuit.components.length
+  const nw2 = st.circuit.wires.length
+  canvas.emit('pointerdown', toClient(probe2.x, probe2.y + 20))
+  canvas.emit('pointerdown', toClient(p2Mid.x, p2Mid.y))
+  assert.equal(st.circuit.components.length, c2 + 1)
+  assert.equal(st.circuit.wires.length, nw2 + 2)
+  assert.equal(st.circuit.components.filter((c) => c.type === 'JUNCTION').length, 2)
 })
