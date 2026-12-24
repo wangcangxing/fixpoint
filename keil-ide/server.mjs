@@ -64,6 +64,7 @@ import { handleUpdaterRoute } from './routes/updater-routes.mjs'
 import { handleSearchRoute } from './routes/search-routes.mjs'
 import { handleProjectRoute } from './routes/project-routes.mjs'
 import { handleProteusRoute } from './routes/proteus-routes.mjs'
+import { handleVboardRoute } from './routes/vboard-routes.mjs'
 import { normalizeProjectKey, readTargetOptions } from '../keil-project-ops.mjs'
 import { createPluginHost, loadExternalPlugins } from '../keil-plugin-host.mjs'
 import { BUILTIN_PLUGINS } from '../keil-builtin-plugins.mjs'
@@ -383,13 +384,13 @@ const DEFAULT_SETTINGS = {
   discovery: {
     indexes: [],
   },
-  // Compiler backend selection (`keil` | `sdcc` | `auto`) + SDCC options.
+  // Compiler backend selection (`keil` | `sdcc` | `fp51` | `auto`) + SDCC options.
   compiler: {
     backend: 'keil',
     sdccPath: '',
     model: 'small',
   },
-  // Per-project compiler backend overrides (`{ [normalizeProjectKey(project)]: 'keil' | 'sdcc' | 'auto' }`).
+  // Per-project compiler backend overrides (`{ [normalizeProjectKey(project)]: 'keil' | 'sdcc' | 'fp51' | 'auto' }`).
   projectCompilers: {},
   // Auto-updater preferences (`electron-updater` wrapper).
   updater: {
@@ -517,13 +518,13 @@ function normalizeCompilerSettings(raw, base = DEFAULT_SETTINGS.compiler) {
   const backendRaw = String(src.backend ?? def.backend ?? 'keil').trim().toLowerCase()
   const modelRaw = String(src.model ?? def.model ?? 'small').trim().toLowerCase()
   return {
-    backend: ['keil', 'sdcc', 'auto'].includes(backendRaw) ? backendRaw : 'keil',
+    backend: ['keil', 'sdcc', 'fp51', 'auto'].includes(backendRaw) ? backendRaw : 'keil',
     sdccPath: typeof src.sdccPath === 'string' ? src.sdccPath.trim() : String(def.sdccPath ?? ''),
     model: ['small', 'medium', 'large', 'huge'].includes(modelRaw) ? modelRaw : 'small',
   }
 }
 
-const VALID_COMPILER_BACKENDS = new Set(['keil', 'sdcc', 'auto'])
+const VALID_COMPILER_BACKENDS = new Set(['keil', 'sdcc', 'fp51', 'auto'])
 function normalizeProjectCompilers(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
   const out = {}
@@ -2653,6 +2654,13 @@ const POST_ROUTES = new Set([
   '/api/proteus/bind',
   '/api/proteus/launch',
   '/api/proteus/run',
+  '/api/vboard/load',
+  '/api/vboard/compile-run',
+  '/api/vboard/run',
+  '/api/vboard/step',
+  '/api/vboard/reset',
+  '/api/vboard/key',
+  '/api/vboard/uart',
 ])
 
 /** API routing. */
@@ -2848,7 +2856,7 @@ async function handleApi(req, res, url) {
         const compPatch = { ...patch.compiler }
         if (compPatch.backend !== undefined) {
           const b = String(compPatch.backend ?? '').trim().toLowerCase()
-          compPatch.backend = ['keil', 'sdcc', 'auto'].includes(b) ? b : 'keil'
+          compPatch.backend = ['keil', 'sdcc', 'fp51', 'auto'].includes(b) ? b : 'keil'
         }
         if (compPatch.sdccPath !== undefined) {
           compPatch.sdccPath = String(compPatch.sdccPath ?? '').trim()
@@ -3874,6 +3882,8 @@ async function handleApi(req, res, url) {
   if (await handleProjectRoute({ req, res, url, settings, saveSettings, readBody, sendJson })) return
 
   if (await handleProteusRoute({ req, res, url, settings, readProjectInfo, readBody, sendJson })) return
+
+  if (await handleVboardRoute({ req, res, url, readBody, sendJson })) return
 
   if (await handleSerialRoute({
     req,

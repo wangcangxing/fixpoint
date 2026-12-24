@@ -2895,6 +2895,14 @@ async function refreshDiagnostics(settings) {
         path: s.sdccPath || '-',
       }))
     }
+    if (doctor.compilers?.fp51) {
+      const f = doctor.compilers.fp51
+      lines.push(t('Fixpoint 后端: {status} · {version} ({source})', {
+        status: f.available ? t('可用') : t('不可用'),
+        version: f.version || '-',
+        source: f.source || 'builtin',
+      }))
+    }
     $('about-doctor').textContent = lines.join('\n')
   } else {
     $('about-doctor').textContent = t('(诊断接口不可用)')
@@ -6868,6 +6876,20 @@ async function boot() {
   $('btn-proteus-bind').onclick = () => bindProteusHex(false)
   $('btn-proteus-launch').onclick = launchProteusSim
   $('btn-proteus-run').onclick = runProteusSim
+  if (globalThis.FixpointVboard?.init) {
+    globalThis.FixpointVboard.init({
+      api,
+      post,
+      t,
+      getCurrentSource: () => ({
+        source: state.editor?.getValue?.() ?? state.current?.text ?? '',
+        file: state.current?.name || 'main.c',
+        path: state.current?.path || '',
+      }),
+    })
+  }
+  if ($('btn-vboard')) $('btn-vboard').onclick = () => globalThis.FixpointVboard?.open()
+  if ($('btn-vboard-close')) $('btn-vboard-close').onclick = () => globalThis.FixpointVboard?.close()
   document.addEventListener('click', (event) => {
     const menu = $('tree-context-menu')
     if (menu && !menu.classList.contains('hidden') && !menu.contains(event.target)) {
@@ -6897,6 +6919,9 @@ async function boot() {
       if (!$('search-modal').classList.contains('hidden')) closeSearchModal()
       if (!$('target-options-modal').classList.contains('hidden')) closeTargetOptions()
       if (!$('proteus-modal').classList.contains('hidden')) closeProteusModal()
+      if ($('vboard-modal') && !$('vboard-modal').classList.contains('hidden')) {
+        globalThis.FixpointVboard?.close()
+      }
     }
   })
   if ($('btn-flash-pick-dir')) {

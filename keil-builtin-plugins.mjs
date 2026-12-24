@@ -23,6 +23,7 @@ import { comparePipelineRuns } from './keil-pipeline-history.mjs'
 import { patchWorkspaceFile, readWorkspaceFile, writeWorkspaceFile } from './keil-workspace-tools.mjs'
 import { searchProjectFiles } from './keil-search.mjs'
 import { createUvscClient, discoverUvscMcp } from './keil-uvsc.mjs'
+import { getSharedVirtualBoard } from './keil-vboard.mjs'
 
 const BUILD_CONFIG = {
   uv4Path: {
@@ -1174,6 +1175,144 @@ const proteusPlugin = {
   },
 }
 
+const vboardPlugin = {
+  name: 'keil-vboard',
+  description: 'Built-in clean-room 8051 Virtual Development Board (LEDs, keys, 7-seg, HD44780 LCD1602, UART, waveform, CPU registers).',
+  inject: ['tools'],
+  Config: {},
+  apply(ctx) {
+    const getBoard = () => (typeof ctx.vboard?.getBoard === 'function' ? ctx.vboard.getBoard() : getSharedVirtualBoard())
+
+    ctx.tools.register({
+      name: 'vboard_load',
+      description: 'Compile and load C51/ASM source or load Intel HEX firmware onto the built-in virtual 8051 board.',
+      parameters: {
+        type: 'object',
+        properties: {
+          source: { type: 'string', default: '', description: 'C51 or MCS-51 assembly source text.' },
+          language: { type: 'string', enum: ['c51', 'c', 'asm', 'a51'], default: 'c51', description: 'Source language.' },
+          file: { type: 'string', default: 'main.c', description: 'Virtual filename for diagnostics.' },
+          hex: { type: 'string', default: '', description: 'Optional Intel HEX text (takes precedence over source).' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const board = getBoard()
+        if (args.hex && String(args.hex).trim()) {
+          const res = board.loadHex(String(args.hex))
+          return { ok: Boolean(res.ok), diagnostics: res.diagnostics ?? [], snapshot: res.snapshot }
+        }
+        const res = board.loadSource({
+          source: String(args.source ?? ''),
+          language: args.language || 'c51',
+          file: args.file || 'main.c',
+        })
+        return {
+          ok: Boolean(res.ok),
+          diagnostics: res.diagnostics ?? [],
+          stats: res.stats ?? null,
+          lineMap: res.lineMap ?? [],
+          snapshot: res.snapshot,
+        }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'vboard_run',
+      description: 'Run the virtual 8051 board until hitting a breakpoint, halt loop, step limit, or cycle limit.',
+      parameters: {
+        type: 'object',
+        properties: {
+          maxCycles: { type: 'integer', default: 50000, min: 1, max: 5000000, description: 'Maximum machine cycles to execute.' },
+          maxSteps: { type: 'integer', default: 50000, min: 1, max: 5000000, description: 'Maximum instructions to execute.' },
+          breakpoints: {
+            type: 'array',
+            items: { type: 'integer' },
+            description: 'Optional list of CODE addresses (0..65535) to break on.',
+          },
+          stopOnHaltLoop: { type: 'boolean', default: true, description: 'Stop immediately when reaching SJMP $.' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const res = getBoard().run({
+          maxCycles: args.maxCycles ?? 50000,
+          maxSteps: args.maxSteps ?? 50000,
+          breakpoints: Array.isArray(args.breakpoints) ? args.breakpoints : [],
+          stopOnHaltLoop: args.stopOnHaltLoop !== false,
+        })
+        return { ok: true, reason: res.reason, steps: res.steps, cycles: res.cycles, pc: res.pc, snapshot: res.snapshot }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'vboard_step',
+      description: 'Single-step the virtual 8051 CPU by `count` instructions.',
+      parameters: {
+        type: 'object',
+        properties: {
+          count: { type: 'integer', default: 1, min: 1, max: 100000, description: 'Number of instructions to step.' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const res = getBoard().step(args.count ?? 1)
+        return { ok: true, steps: res.steps, last: res.last ?? null, snapshot: res.snapshot }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'vboard_state',
+      description: 'Read the full virtual 8051 board snapshot (CPU registers, ports, LEDs, keys, 7-seg, LCD1602, UART, waveform).',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      execute: async () => ({ ok: true, snapshot: getBoard().getSnapshot() }),
+    })
+
+    ctx.tools.register({
+      name: 'vboard_press_key',
+      description: 'Press or release one tactile key (K0..K3) on the virtual 8051 board.',
+      parameters: {
+        type: 'object',
+        properties: {
+          index: { type: 'integer', min: 0, max: 3, description: 'Key index 0..3.' },
+          pressed: { type: 'boolean', description: 'true to press (active-low), false to release.' },
+        },
+        required: ['index', 'pressed'],
+        additionalProperties: false,
+      },
+      execute: async (args) => ({ ok: true, snapshot: getBoard().setKey(args.index, Boolean(args.pressed)) }),
+    })
+
+    ctx.tools.register({
+      name: 'vboard_send_uart',
+      description: 'Inject UART RX bytes/text into the virtual 8051 board (or clear UART buffers).',
+      parameters: {
+        type: 'object',
+        properties: {
+          data: { type: 'string', default: '', description: 'Text to send to UART RX (SBUF).' },
+          clear: { type: 'boolean', default: false, description: 'When true, clear TX/RX UART buffers instead of sending.' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const board = getBoard()
+        const snapshot = args.clear ? board.clearUart() : board.sendUart(String(args.data ?? ''))
+        return { ok: true, snapshot }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'vboard_read_lcd',
+      description: 'Read the current HD44780 LCD1602 display lines, cursor position, and flags from the virtual 8051 board.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      execute: async () => {
+        const snap = getBoard().getSnapshot()
+        return { ok: true, lcd1602: snap.lcd1602 }
+      },
+    })
+  },
+}
+
 export const BUILTIN_PLUGINS = [
   buildPlugin,
   lintPlugin,
@@ -1185,6 +1324,7 @@ export const BUILTIN_PLUGINS = [
   debugPlugin,
   serialPlugin,
   proteusPlugin,
+  vboardPlugin,
 ]
 
 export default BUILTIN_PLUGINS

@@ -171,7 +171,7 @@ test('plugin lifecycle: config, inject, disable, duplicate rollback and disposal
   await assert.rejects(() => host.callTool('test_echo', { value: 'hi' }), (error) => error.code === 'HOST_DISPOSED')
 })
 
-test('built-in plugins register 33 tools across 10 plugins and honour config overrides', async () => {
+test('built-in plugins register 40 tools across 11 plugins and honour config overrides', async () => {
   const host = createPluginHost({
     plugins: BUILTIN_PLUGINS,
     config: {
@@ -179,9 +179,9 @@ test('built-in plugins register 33 tools across 10 plugins and honour config ove
       'keil-timer-calc': { defaultTimerFoscMHz: 11.0592 },
     },
   })
-  assert.equal(host.listPlugins().length, 10)
+  assert.equal(host.listPlugins().length, 11)
   assert.deepEqual(host.listPlugins().map((plugin) => plugin.status), [
-    'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active',
+    'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active', 'active',
   ])
   assert.deepEqual(host.listTools().map((tool) => tool.name), [
     'keil_build',
@@ -217,6 +217,13 @@ test('built-in plugins register 33 tools across 10 plugins and honour config ove
     'keil_proteus_verify',
     'keil_proteus_read_schematic',
     'keil_proteus_read_schematic_via_sdf',
+    'vboard_load',
+    'vboard_run',
+    'vboard_step',
+    'vboard_state',
+    'vboard_press_key',
+    'vboard_send_uart',
+    'vboard_read_lcd',
   ])
   for (const tool of host.listTools()) {
     for (const [propName, propSchema] of Object.entries(tool.parameters?.properties ?? {})) {
@@ -520,9 +527,9 @@ test('HTTP: /api/plugins, /api/tools and /api/tools/call use the built-in host',
     const list = await (await fetch(`${base}/api/plugins`)).json()
     assert.equal(list.ok, true)
     assert.equal(list.apiVersion, 1)
-    assert.equal(list.counts.plugins, 10)
-    assert.equal(list.counts.active, 10)
-    assert.equal(list.counts.tools, 33)
+    assert.equal(list.counts.plugins, 11)
+    assert.equal(list.counts.active, 11)
+    assert.equal(list.counts.tools, 40)
     assert.equal(list.plugins.find((plugin) => plugin.name === 'keil-c51-lint').config.maxDiagnostics, 1)
     const buildTool = list.tools.find((tool) => tool.name === 'keil_build')
     assert.equal(buildTool.parameters.properties.project.type, 'string')
@@ -872,5 +879,39 @@ test('keil-serial plugin exposes 5 tools backed by injected serial service and d
     assert.match(err.error, /COM3 busy/)
   } finally {
     failing.dispose()
+  }
+})
+
+test('keil-vboard plugin exposes 7 tools backed by shared/injected VirtualBoard', async () => {
+  const host = createPluginHost({ plugins: BUILTIN_PLUGINS })
+  try {
+    const loaded = await host.callTool('vboard_load', {
+      source: '#include <reg51.h>\nvoid main(void){ SBUF = 0x41; while(!TI); TI = 0; P1 = 0xFE; }\n',
+      language: 'c51',
+      file: 'main.c',
+    })
+    assert.equal(loaded.ok, true)
+    const ran = await host.callTool('vboard_run', { maxCycles: 5000, maxSteps: 5000 })
+    assert.equal(ran.ok, true)
+    assert.equal(ran.reason, 'halt-loop')
+    assert.equal(ran.snapshot.uart.txText, 'A')
+    assert.equal(ran.snapshot.cpu.p1, 0xfe)
+    const stepped = await host.callTool('vboard_step', { count: 2 })
+    assert.equal(stepped.ok, true)
+    assert.equal(stepped.steps, 2)
+    const keyRes = await host.callTool('vboard_press_key', { index: 0, pressed: true })
+    assert.equal(keyRes.ok, true)
+    assert.equal(keyRes.snapshot.keys[0].pressed, true)
+    const uartRes = await host.callTool('vboard_send_uart', { data: 'Z' })
+    assert.equal(uartRes.ok, true)
+    assert.equal(uartRes.snapshot.uart.rxText, 'Z')
+    const state = await host.callTool('vboard_state', {})
+    assert.equal(state.ok, true)
+    assert.equal(state.snapshot.loaded, true)
+    const lcd = await host.callTool('vboard_read_lcd', {})
+    assert.equal(lcd.ok, true)
+    assert.equal(lcd.lcd1602.lines.length, 2)
+  } finally {
+    host.dispose()
   }
 })
