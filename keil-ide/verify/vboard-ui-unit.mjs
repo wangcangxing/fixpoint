@@ -212,11 +212,13 @@ test('index.html: unique ids, balanced <div>, fp51 options, Virtual Board modal,
   assert.match(html, /<select\b[^>]*id="to-compiler-backend"[^>]*>[\s\S]*?<option\s+value="fp51"/i)
   assert.match(appJs, /doctor\.compilers\?\.fp51/)
 
-  // Script order: i18n.js -> app.js -> vboard-ui.js -> custom-select.js
+  // Script order: i18n.js -> vboard-ui.js -> app.js -> custom-select.js
+  // (app.js calls FixpointVboard.init() synchronously during boot())
   const scripts = [...html.matchAll(/<script\b[^>]*\bsrc="([^"]+)"/gi)].map((m) => m[1])
   const idx = (name) => scripts.findIndex((s) => s.endsWith(name))
-  assert.ok(idx('/i18n.js') >= 0 && idx('/app.js') > idx('/i18n.js'))
-  assert.ok(idx('/vboard-ui.js') > idx('/app.js') && idx('/custom-select.js') > idx('/vboard-ui.js'))
+  assert.ok(idx('/i18n.js') >= 0 && idx('/vboard-ui.js') > idx('/i18n.js'))
+  assert.ok(idx('/app.js') > idx('/vboard-ui.js') && idx('/custom-select.js') > idx('/app.js'))
+  assert.match(appJs, /globalThis\.FixpointVboard\.init\s*\(/)
   assert.match(css, /\.vboard-box\b/)
   assert.match(css, /\.vboard-lcd-screen\b/)
 })
@@ -274,7 +276,21 @@ test('vboard-ui.js: never uses innerHTML and renders snapshot safely', async () 
 test('vboard-ui.js: compile-run, step, run, reset, key, uart, and compile error diagnostics wiring', async () => {
   const { vboard, byId, calls } = loadVboardSandbox()
 
-  await vboard.compileAndRun()
+  // Verify init() actually attached onclick handlers to modal buttons
+  for (const btnId of [
+    'btn-vboard-refresh',
+    'btn-vboard-compile-run',
+    'btn-vboard-run',
+    'btn-vboard-step',
+    'btn-vboard-reset',
+    'btn-vboard-lcd-theme',
+    'btn-vboard-uart-send',
+    'btn-vboard-uart-clear',
+  ]) {
+    assert.equal(typeof byId.get(btnId).onclick, 'function', `expected onclick bound on #${btnId}`)
+  }
+
+  await byId.get('btn-vboard-compile-run').onclick()
   await vboard.stepCpu()
   await vboard.runCpu()
   await vboard.resetCpu()
