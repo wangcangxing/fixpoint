@@ -1073,6 +1073,14 @@
     '已打开原理图: {path}': 'Opened schematic: {path}',
     '请先输入 .fpcir.json 文件路径': 'Enter a .fpcir.json file path first',
     '无 ERC 问题': 'No ERC issues',
+    // Logs bottom-panel tab
+    '日志': 'Logs',
+    '复制全部': 'Copy All',
+    '清空': 'Clear',
+    '暂无日志': 'No logs yet',
+    '已复制日志': 'Logs copied',
+    '日志级别过滤': 'Filter log level',
+    '日志文件位置': 'Log file path',
   }).map(([source, translation]) => [normalize(source), translation])))
 
   let language = 'zh'

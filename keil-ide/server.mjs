@@ -66,6 +66,8 @@ import { handleProjectRoute } from './routes/project-routes.mjs'
 import { handleProteusRoute } from './routes/proteus-routes.mjs'
 import { handleVboardRoute } from './routes/vboard-routes.mjs'
 import { handleSchematicRoute } from './routes/schematic-routes.mjs'
+import { handleLogsRoute } from './routes/logs-routes.mjs'
+import { getSharedLogger } from '../keil-logger.mjs'
 import { normalizeProjectKey, readTargetOptions } from '../keil-project-ops.mjs'
 import { createPluginHost, loadExternalPlugins } from '../keil-plugin-host.mjs'
 import { BUILTIN_PLUGINS } from '../keil-builtin-plugins.mjs'
@@ -2545,6 +2547,15 @@ function readBody(req) {
 
 /** Send a JSON response. */
 function sendJson(res, status, value) {
+  if (status >= 400) {
+    const reqUrl = String(res?.req?.url ?? '')
+    const reqPath = reqUrl.split('?')[0]
+    if (!reqPath.startsWith('/api/logs')) {
+      const level = status >= 500 ? 'error' : 'warn'
+      const detail = value && typeof value === 'object' ? (value.error || value.message || '') : ''
+      getSharedLogger().log(level, 'server', `${res?.req?.method ?? 'HTTP'} ${reqPath || '/'} -> ${status}`, detail)
+    }
+  }
   const body = JSON.stringify(value)
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -2671,6 +2682,8 @@ const POST_ROUTES = new Set([
   '/api/schematic/uart',
   '/api/schematic/save',
   '/api/schematic/open',
+  '/api/logs/client',
+  '/api/logs/clear',
 ])
 
 /** API routing. */
@@ -3897,6 +3910,8 @@ async function handleApi(req, res, url) {
 
   if (await handleSchematicRoute({ req, res, url, settings, readBody, sendJson })) return
 
+  if (await handleLogsRoute({ req, res, url, readBody, sendJson })) return
+
   if (await handleSerialRoute({
     req,
     res,
@@ -4145,6 +4160,7 @@ const server = createServer(async (req, res) => {
     }
     return sendFile(res, safe)
   } catch (error) {
+    getSharedLogger().error('server', `Unhandled error on ${req.method} ${req.url}`, error?.stack || error?.message || String(error))
     return sendJson(res, 500, { error: error.message })
   }
 })
@@ -4170,6 +4186,7 @@ server.on('error', async (error) => {
 })
 
 server.listen(PORT, HOST, () => {
+  getSharedLogger().info('server', 'Fixpoint server started', `http://${HOST}:${PORT}/ (pid ${process.pid})`)
   process.stdout.write(`Fixpoint v0.1 (Powered by wangcangxing)  http://${HOST}:${PORT}/  (pid ${process.pid})\n`)
 })
 
@@ -4177,6 +4194,7 @@ let closePromise = null
 /** Graceful in-process shutdown for Electron; plain CLI users never call it. */
 export function closeServer() {
   if (closePromise) return closePromise
+  getSharedLogger().info('server', 'Fixpoint server stopped', `http://${HOST}:${PORT}/`)
   closePromise = (async () => {
     await Promise.allSettled([
       Promise.resolve(serialMonitor?.close?.()),

@@ -13,6 +13,19 @@ import { app, BrowserWindow, nativeTheme, shell } from 'electron'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { safeExternalUrl } from './external-url.mjs'
+import { getSharedLogger } from '../keil-logger.mjs'
+
+const logger = getSharedLogger()
+
+process.on('uncaughtException', (err) => {
+  logger.error('main', `Uncaught exception: ${err?.message || err}`, err?.stack || String(err))
+})
+process.on('unhandledRejection', (reason) => {
+  const detail = reason instanceof Error ? (reason.stack || reason.message) : String(reason)
+  logger.error('main', `Unhandled rejection: ${reason?.message || reason}`, detail)
+})
+
+logger.info('main', 'Fixpoint desktop starting', `electron ${process.versions.electron || ''}`)
 
 const here = dirname(fileURLToPath(import.meta.url))
 const PORT = Number(process.env.KEIL_IDE_PORT ?? 4870)
@@ -110,6 +123,38 @@ function createWindow() {
     if (safe) shell.openExternal(safe).catch(() => {})
   })
   win.webContents.on('will-attach-webview', (event) => event.preventDefault())
+  win.webContents.on('render-process-gone', (_event, details) => {
+    logger.error('main', `Renderer process gone: ${details?.reason || 'unknown'}`, details)
+  })
+  win.webContents.on('console-message', (event, levelOrDetails, message, line, sourceId) => {
+    // Support both Electron 37+ details object and legacy positional arguments.
+    let level
+    let msg
+    let src
+    let lineNo
+    if (levelOrDetails && typeof levelOrDetails === 'object') {
+      level = levelOrDetails.level
+      msg = levelOrDetails.message
+      src = levelOrDetails.sourceId
+      lineNo = levelOrDetails.lineNumber
+    } else if (event && typeof event === 'object' && event.message !== undefined) {
+      level = event.level
+      msg = event.message
+      src = event.sourceId
+      lineNo = event.lineNumber
+    } else {
+      level = levelOrDetails
+      msg = message
+      src = sourceId
+      lineNo = line
+    }
+    const norm = typeof level === 'string'
+      ? (level === 'error' ? 'error' : level === 'warning' || level === 'warn' ? 'warn' : '')
+      : (level === 3 ? 'error' : level === 2 ? 'warn' : '')
+    if (!norm) return
+    const loc = src ? `${src}:${lineNo ?? 0}` : ''
+    logger.log(norm, 'renderer', String(msg || ''), loc)
+  })
   return win
 }
 

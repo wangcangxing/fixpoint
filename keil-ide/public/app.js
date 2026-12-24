@@ -91,6 +91,10 @@ document.addEventListener('pointerdown', (event) => {
 async function api(path, options) {
   const response = await fetch(path, options)
   const text = await response.text()
+  if (!response.ok && !globalThis.FixpointLogs?.isLogUrl?.(path)) {
+    const method = options?.method || 'GET'
+    globalThis.FixpointLogs?.reportClientLog?.('error', `${method} ${path} HTTP ${response.status}`, text.slice(0, 500))
+  }
   try {
     return JSON.parse(text)
   } catch {
@@ -6904,6 +6908,9 @@ async function boot() {
   }
   if ($('btn-schematic')) $('btn-schematic').onclick = () => globalThis.FixpointSchematic?.open()
   if ($('btn-schematic-close')) $('btn-schematic-close').onclick = () => globalThis.FixpointSchematic?.close()
+  if (globalThis.FixpointLogs?.init) {
+    globalThis.FixpointLogs.init({ t })
+  }
   document.addEventListener('click', (event) => {
     const menu = $('tree-context-menu')
     if (menu && !menu.classList.contains('hidden') && !menu.contains(event.target)) {

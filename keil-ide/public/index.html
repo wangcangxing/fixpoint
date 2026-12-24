@@ -185,8 +185,25 @@
     <div class="splitter-h" id="split-problems" title="上下拖动调整问题面板高度（双击复位）"></div>
 
     <footer class="pane problems" id="pane-problems">
-      <div class="pane-title">问题 <span id="problem-count" class="dim"></span></div>
+      <div class="pane-title bottom-tabs" role="tablist">
+        <button type="button" id="tab-problems" class="bottom-tab active" role="tab">问题 <span id="problem-count" class="dim"></span></button>
+        <button type="button" id="tab-logs" class="bottom-tab" role="tab">日志 <span id="log-err-badge" class="log-badge hidden">0</span></button>
+      </div>
       <ul id="problems"></ul>
+      <div id="pane-logs" class="logs-pane hidden">
+        <div class="logs-toolbar">
+          <select id="log-filter" aria-label="日志级别过滤">
+            <option value="all">all</option>
+            <option value="warn">warn</option>
+            <option value="error">error</option>
+          </select>
+          <button type="button" id="btn-log-refresh" class="tiny">刷新</button>
+          <button type="button" id="btn-log-copy" class="tiny">复制全部</button>
+          <button type="button" id="btn-log-clear" class="tiny">清空</button>
+          <span id="log-file-path" class="log-path dim" title="日志文件位置"></span>
+        </div>
+        <div id="log-list" class="log-list" role="log" aria-live="polite"></div>
+      </div>
     </footer>
 
     <div class="statusbar" role="status" aria-label="工程与 AI 状态">
@@ -1430,6 +1447,7 @@
     <script src="/i18n.js"></script>
     <script src="/vboard-ui.js"></script>
     <script src="/schematic-ui.js"></script>
+    <script src="/logs-ui.js"></script>
     <script src="/app.js"></script>
     <script src="/custom-select.js"></script>
     <script src="/custom-tooltip.js"></script>
